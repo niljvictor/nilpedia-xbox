@@ -25,8 +25,10 @@ jobs:
             Where-Object { $_.Name -match '^10\.0\.\d+\.0$' } |
             Sort-Object { [version]$_.Name } -Descending
           $chosen = $versions[0].Name
+          $binRoot = "C:\Program Files (x86)\Windows Kits\10\bin\$chosen\x64"
           Write-Host "Windows SDK selecionado: $chosen"
           "version=$chosen" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "bin=$binRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Gerar certificado temporário de assinatura (Sideload Dev Mode)
         id: cert
@@ -53,7 +55,7 @@ jobs:
             /p:Platform=x64 `
             /p:TargetPlatformVersion=${{ steps.sdk.outputs.version }}
 
-      - name: Compilar pacote MSIX x64 para Xbox Dev Mode
+      - name: Compilar binários UWP x64
         shell: pwsh
         run: |
           msbuild NilpediaXbox.csproj `
@@ -61,20 +63,26 @@ jobs:
             /p:Configuration=Release `
             /p:Platform=x64 `
             /p:TargetPlatformVersion=${{ steps.sdk.outputs.version }} `
-            /p:AppxBundle=Never `
-            /p:UapAppxPackageBuildMode=SideloadOnly `
-            /p:AppxPackageSigningEnabled=true `
-            /p:PackageCertificateKeyFile="${{ steps.cert.outputs.pfx }}" `
-            /p:PackageCertificatePassword="${{ steps.cert.outputs.pass }}" `
-            /p:GenerateAppxPackageOnBuild=true `
-            /p:AppxPackageDir=AppPackages\
+            /p:AppxPackage=false `
+            /p:GenerateAppxPackageOnBuild=false
 
-      - name: Preparar pasta final para download (MSIX + Dependências + Certificado)
+      - name: Empacotar e assinar .msix com MakeAppx e SignTool
         shell: pwsh
         run: |
-          $outDir = "ReleaseXbox"
+          $layoutDir = "bin\x64\Release"
+          $outDir    = "ReleaseXbox"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          Copy-Item -Path "AppPackages\*" -Destination $outDir -Recurse -Force
+
+          $makeAppx = Join-Path "${{ steps.sdk.outputs.bin }}" "makeappx.exe"
+          $signTool = Join-Path "${{ steps.sdk.outputs.bin }}" "signtool.exe"
+          $msixPath = Join-Path $outDir "NilpediaXbox_1.0.0.0_x64.msix"
+
+          & $makeAppx pack /d $layoutDir /p $msixPath /o
+          if ($LASTEXITCODE -ne 0) { throw "Falha no MakeAppx" }
+
+          & $signTool sign /fd SHA256 /f "${{ steps.cert.outputs.pfx }}" /p "${{ steps.cert.outputs.pass }}" $msixPath
+          if ($LASTEXITCODE -ne 0) { throw "Falha no SignTool" }
+
           Copy-Item -Path "${{ steps.cert.outputs.cer }}" -Destination $outDir -Force
           Get-ChildItem -Path $outDir -Recurse | Select-Object FullName, Length
 
