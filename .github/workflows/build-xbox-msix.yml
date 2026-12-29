@@ -1,36 +1,86 @@
-- name: Empacotar e assinar .msix com MakeAppx e SignTool
+name: Build Nilpédia Xbox UWP (.msix)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build-uwp-x64:
+    runs-on: windows-2022
+
+    steps:
+      - name: Baixar código do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar MSBuild (Visual Studio 2022)
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Detectar Windows SDK instalado no Runner
+        id: sdk
         shell: pwsh
         run: |
-          $binDir    = "bin\x64\Release"
-          $layoutDir = "AppxLayout"
-          $outDir    = "ReleaseXbox"
-          if (Test-Path $layoutDir) { Remove-Item $layoutDir -Recurse -Force }
-          New-Item -ItemType Directory -Force -Path $layoutDir, $outDir | Out-Null
+          $sdkBase = "C:\Program Files (x86)\Windows Kits\10\Include"
+          $versions = Get-ChildItem $sdkBase -Directory |
+            Where-Object { $_.Name -match '^10\.0\.\d+\.0$' } |
+            Sort-Object { [version]$_.Name } -Descending
+          $chosen = $versions[0].Name
+          $binRoot = "C:\Program Files (x86)\Windows Kits\10\bin\$chosen\x64"
+          Write-Host "Windows SDK selecionado: $chosen"
+          "version=$chosen" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "bin=$binRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
-          Copy-Item -Path "$binDir\*" -Destination $layoutDir -Recurse -Force
+      - name: Gerar certificado temporário de assinatura (Sideload Dev Mode)
+        id: cert
+        shell: pwsh
+        run: |
+          $tempPass = [guid]::NewGuid().ToString("N")
+          $secPass  = ConvertTo-SecureString -String $tempPass -Force -AsPlainText
+          $cert     = New-SelfSignedCertificate -Type Custom -Subject "CN=NilpediaXbox" -KeyUsage DigitalSignature -FriendlyName "NilpediaXboxDevCert" -CertStoreLocation "Cert:\CurrentUser\My" -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
+          $pfxPath  = Join-Path $env:RUNNER_TEMP "NilpediaXbox_TempKey.pfx"
+          $cerPath  = Join-Path $env:RUNNER_TEMP "NilpediaXbox.cer"
+          Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $secPass | Out-Null
+          Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
+          Write-Host "::add-mask::$tempPass"
+          "pfx=$pfxPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "cer=$cerPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "pass=$tempPass" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
-          if (-not (Test-Path "$layoutDir\Assets") -and (Test-Path "Assets")) {
-            Copy-Item -Path "Assets" -Destination "$layoutDir\Assets" -Recurse -Force
-          }
+      - name: Restaurar pacotes NuGet (WinUI 2.8 + WebView2)
+        shell: pwsh
+        run: |
+          msbuild NilpediaXbox.csproj `
+            /t:Restore `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            /p:TargetPlatformVersion=${{ steps.sdk.outputs.version }}
 
-          $manifestSource = Get-ChildItem -Path $binDir, "obj\x64\Release", "." -Filter "AppxManifest.xml" -Recurse -ErrorAction SilentlyContinue |
-            Select-Object -First 1 -ExpandProperty FullName
+      - name: Compilar binários UWP x64
+        shell: pwsh
+        run: |
+          msbuild NilpediaXbox.csproj `
+            /t:Build `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            /p:TargetPlatformVersion=${{ steps.sdk.outputs.version }} `
+            /p:AppxPackage=false `
+            /p:GenerateAppxPackageOnBuild=false
 
-          if ($manifestSource) {
-            Copy-Item -Path $manifestSource -Destination "$layoutDir\AppxManifest.xml" -Force
-          } else {
-            Copy-Item -Path "Package.appxmanifest" -Destination "$layoutDir\AppxManifest.xml" -Force
-          }
+      - name: Empacotar e assinar .msix com MakeAppx e SignTool
 
-          $makeAppx = Join-Path "${{ steps.sdk.outputs.bin }}" "makeappx.exe"
-          $signTool = Join-Path "${{ steps.sdk.outputs.bin }}" "signtool.exe"
-          $msixPath = Join-Path $outDir "NilpediaXbox_1.0.0.0_x64.msix"
+Copy path
+shell
+:
+pwsh
 
-          & $makeAppx pack /d $layoutDir /p $msixPath /o
-          if ($LASTEXITCODE -ne 0) { throw "Falha no MakeAppx" }
+Copy path
+run
+:
+$binDir = "bin\x64\Release" $layoutDir = "AppxLayout" $outDir = "ReleaseXbox" if (Test-Path $layoutDir) { Remove-Item $layoutDir -Recurse -Force } New-Item -ItemType Directory -Force -Path $layoutDir, $outDir | Out-Null Copy-Item -Path "$binDir\*" -Destination $layoutDir -Recurse -Force if (-not (Test-Path "$layoutDir\Assets") -and (Test-Path "Assets")) { Copy-Item -Path "Assets" -Destination "$layoutDir\Assets" -Recurse -Force } $manifestSource = Get-ChildItem -Path $binDir, "obj\x64\Release", "." -Filter "AppxManifest.xml" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName if ($manifestSource) { Copy-Item -Path $manifestSource -Destination "$layoutDir\AppxManifest.xml" -Force } else { Copy-Item -Path "Package.appxmanifest" -Destination "$layoutDir\AppxManifest.xml" -Force } $makeAppx = Join-Path "${{ steps.sdk.outputs.bin }}" "makeappx.exe" $signTool = Join-Path "${{ steps.sdk.outputs.bin }}" "signtool.exe" $msixPath = Join-Path $outDir "NilpediaXbox_1.0.0.0_x64.msix" & $makeAppx pack /d $layoutDir /p $msixPath /o if ($LASTEXITCODE -ne 0) { throw "Falha no MakeAppx" } & $signTool sign /fd SHA256 /f "${{ steps.cert.outputs.pfx }}" /p "${{ steps.cert.outputs.pass }}" $msixPath if ($LASTEXITCODE -ne 0) { throw "Falha no SignTool" } Copy-Item -Path "${{ steps.cert.outputs.cer }}" -Destination $outDir -Force Get-ChildItem -Path $outDir -Recurse | Select-Object FullName, Length
 
-          & $signTool sign /fd SHA256 /f "${{ steps.cert.outputs.pfx }}" /p "${{ steps.cert.outputs.pass }}" $msixPath
-          if ($LASTEXITCODE -ne 0) { throw "Falha no SignTool" }
-
-          Copy-Item -Path "${{ steps.cert.outputs.cer }}" -Destination $outDir -Force
-          Get-ChildItem -Path $outDir -Recurse | Select-Object FullName, Length
+      - name: Publicar pacote pronto para instalar no Xbox Device Portal
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nilpedia-Xbox-DevMode-x64
+          path: ReleaseXbox/
+          retention-days: 30
