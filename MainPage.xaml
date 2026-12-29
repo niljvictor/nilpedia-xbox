@@ -25,6 +25,7 @@
                 <Button x:Name="BtnForward" Content="➡" Click="BtnForward_Click" IsEnabled="False" Background="#16201A" BorderBrush="#26382D" Padding="10,5" CornerRadius="6" />
                 <Button x:Name="BtnHome" Content="🏠 Nilpédia" Click="BtnHome_Click" Background="#107C10" Foreground="White" BorderBrush="#00E676" Padding="12,5" CornerRadius="6" FontWeight="SemiBold" />
                 <Button x:Name="BtnReload" Content="🔄" Click="BtnReload_Click" Background="#16201A" BorderBrush="#26382D" Padding="10,5" CornerRadius="6" />
+                <Button x:Name="BtnDirectDownload" Content="⬇ Baixar Link" Click="BtnDirectDownload_Click" Background="#1B4D89" Foreground="White" BorderBrush="#4DA3FF" Padding="10,5" CornerRadius="6" FontWeight="SemiBold" />
             </StackPanel>
 
             <!-- Endereço atual -->
@@ -46,7 +47,7 @@
         <!-- Motor WebView2 (Chromium) carregando o Nilpédia Online -->
         <muxc:WebView2 x:Name="Browser" Grid.Row="1" />
 
-        <!-- Barra Inferior de Progresso de Download (aparece quando há download ativo ou finalizado) -->
+        <!-- Barra Inferior de Progresso de Download -->
         <Border x:Name="DownloadBar"
                 Grid.Row="2"
                 Visibility="Collapsed"
