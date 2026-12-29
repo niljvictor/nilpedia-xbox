@@ -1,0 +1,8 @@
+bin/
+obj/
+AppPackages/
+ReleaseXbox/
+.vs/
+*.pfx
+*.cer
+*.user
