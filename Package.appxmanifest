@@ -11,8 +11,6 @@
     Publisher="CN=NilpediaXbox"
     Version="1.0.0.0" />
 
-  <mp:PhoneIdentity PhoneProductId="a8c4e5d2-7b3f-4f91-9a2e-6e3d4b1c8f20" PhonePublisherId="00000000-0000-0000-0000-000000000000" />
-
   <Properties>
     <DisplayName>Nilpédia RetroGames</DisplayName>
     <PublisherDisplayName>Nil RetroGames</PublisherDisplayName>
@@ -46,6 +44,9 @@
         </uap:DefaultTile>
         <uap:SplashScreen Image="Assets\SplashScreen.png" BackgroundColor="#0A0C0B" />
       </uap:VisualElements>
+      <Extensions>
+        <mp:PhoneIdentity PhoneProductId="a8c4e5d2-7b3f-4f91-9a2e-6e3d4b1c8f20" PhonePublisherId="00000000-0000-0000-0000-000000000000" />
+      </Extensions>
     </Application>
   </Applications>
 
