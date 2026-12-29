@@ -67,16 +67,41 @@ jobs:
             /p:GenerateAppxPackageOnBuild=false
 
       - name: Empacotar e assinar .msix com MakeAppx e SignTool
+        shell: pwsh
+        run: |
+          $binDir    = "bin\x64\Release"
+          $layoutDir = "AppxLayout"
+          $outDir    = "ReleaseXbox"
+          if (Test-Path $layoutDir) { Remove-Item $layoutDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $layoutDir, $outDir | Out-Null
 
-Copy path
-shell
-:
-pwsh
+          Copy-Item -Path "$binDir\*" -Destination $layoutDir -Recurse -Force
 
-Copy path
-run
-:
-$binDir = "bin\x64\Release" $layoutDir = "AppxLayout" $outDir = "ReleaseXbox" if (Test-Path $layoutDir) { Remove-Item $layoutDir -Recurse -Force } New-Item -ItemType Directory -Force -Path $layoutDir, $outDir | Out-Null Copy-Item -Path "$binDir\*" -Destination $layoutDir -Recurse -Force if (-not (Test-Path "$layoutDir\Assets") -and (Test-Path "Assets")) { Copy-Item -Path "Assets" -Destination "$layoutDir\Assets" -Recurse -Force } $manifestSource = Get-ChildItem -Path $binDir, "obj\x64\Release", "." -Filter "AppxManifest.xml" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName if ($manifestSource) { Copy-Item -Path $manifestSource -Destination "$layoutDir\AppxManifest.xml" -Force } else { Copy-Item -Path "Package.appxmanifest" -Destination "$layoutDir\AppxManifest.xml" -Force } $makeAppx = Join-Path "${{ steps.sdk.outputs.bin }}" "makeappx.exe" $signTool = Join-Path "${{ steps.sdk.outputs.bin }}" "signtool.exe" $msixPath = Join-Path $outDir "NilpediaXbox_1.0.0.0_x64.msix" & $makeAppx pack /d $layoutDir /p $msixPath /o if ($LASTEXITCODE -ne 0) { throw "Falha no MakeAppx" } & $signTool sign /fd SHA256 /f "${{ steps.cert.outputs.pfx }}" /p "${{ steps.cert.outputs.pass }}" $msixPath if ($LASTEXITCODE -ne 0) { throw "Falha no SignTool" } Copy-Item -Path "${{ steps.cert.outputs.cer }}" -Destination $outDir -Force Get-ChildItem -Path $outDir -Recurse | Select-Object FullName, Length
+          if (-not (Test-Path "$layoutDir\Assets") -and (Test-Path "Assets")) {
+            Copy-Item -Path "Assets" -Destination "$layoutDir\Assets" -Recurse -Force
+          }
+
+          $manifestSource = Get-ChildItem -Path $binDir, "obj\x64\Release", "." -Filter "AppxManifest.xml" -Recurse -ErrorAction SilentlyContinue |
+            Select-Object -First 1 -ExpandProperty FullName
+
+          if ($manifestSource) {
+            Copy-Item -Path $manifestSource -Destination "$layoutDir\AppxManifest.xml" -Force
+          } else {
+            Copy-Item -Path "Package.appxmanifest" -Destination "$layoutDir\AppxManifest.xml" -Force
+          }
+
+          $makeAppx = Join-Path "${{ steps.sdk.outputs.bin }}" "makeappx.exe"
+          $signTool = Join-Path "${{ steps.sdk.outputs.bin }}" "signtool.exe"
+          $msixPath = Join-Path $outDir "NilpediaXbox_1.0.0.0_x64.msix"
+
+          & $makeAppx pack /d $layoutDir /p $msixPath /o
+          if ($LASTEXITCODE -ne 0) { throw "Falha no MakeAppx" }
+
+          & $signTool sign /fd SHA256 /f "${{ steps.cert.outputs.pfx }}" /p "${{ steps.cert.outputs.pass }}" $msixPath
+          if ($LASTEXITCODE -ne 0) { throw "Falha no SignTool" }
+
+          Copy-Item -Path "${{ steps.cert.outputs.cer }}" -Destination $outDir -Force
+          Get-ChildItem -Path $outDir -Recurse | Select-Object FullName, Length
 
       - name: Publicar pacote pronto para instalar no Xbox Device Portal
         uses: actions/upload-artifact@v4
