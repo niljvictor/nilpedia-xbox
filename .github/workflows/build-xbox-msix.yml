@@ -1,0 +1,86 @@
+name: Build Nilpédia Xbox UWP (.msix)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build-uwp-x64:
+    runs-on: windows-2022
+
+    steps:
+      - name: Baixar código do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar MSBuild (Visual Studio 2022)
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Detectar Windows SDK instalado no Runner
+        id: sdk
+        shell: pwsh
+        run: |
+          $sdkBase = "C:\Program Files (x86)\Windows Kits\10\Include"
+          $versions = Get-ChildItem $sdkBase -Directory |
+            Where-Object { $_.Name -match '^10\.0\.\d+\.0$' } |
+            Sort-Object { [version]$_.Name } -Descending
+          $chosen = $versions[0].Name
+          Write-Host "Windows SDK selecionado: $chosen"
+          "version=$chosen" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Gerar certificado temporário de assinatura (Sideload Dev Mode)
+        id: cert
+        shell: pwsh
+        run: |
+          $tempPass = [guid]::NewGuid().ToString("N")
+          $secPass  = ConvertTo-SecureString -String $tempPass -Force -AsPlainText
+          $cert     = New-SelfSignedCertificate -Type Custom -Subject "CN=NilpediaXbox" -KeyUsage DigitalSignature -FriendlyName "NilpediaXboxDevCert" -CertStoreLocation "Cert:\CurrentUser\My" -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
+          $pfxPath  = Join-Path $env:RUNNER_TEMP "NilpediaXbox_TempKey.pfx"
+          $cerPath  = Join-Path $env:RUNNER_TEMP "NilpediaXbox.cer"
+          Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $secPass | Out-Null
+          Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
+          Write-Host "::add-mask::$tempPass"
+          "pfx=$pfxPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "cer=$cerPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "pass=$tempPass" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Restaurar pacotes NuGet (WinUI 2.8 + WebView2)
+        shell: pwsh
+        run: |
+          msbuild NilpediaXbox.csproj `
+            /t:Restore `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            /p:TargetPlatformVersion=${{ steps.sdk.outputs.version }}
+
+      - name: Compilar pacote MSIX x64 para Xbox Dev Mode
+        shell: pwsh
+        run: |
+          msbuild NilpediaXbox.csproj `
+            /t:Build `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            /p:TargetPlatformVersion=${{ steps.sdk.outputs.version }} `
+            /p:AppxBundle=Never `
+            /p:UapAppxPackageBuildMode=SideloadOnly `
+            /p:AppxPackageSigningEnabled=true `
+            /p:PackageCertificateKeyFile="${{ steps.cert.outputs.pfx }}" `
+            /p:PackageCertificatePassword="${{ steps.cert.outputs.pass }}" `
+            /p:GenerateAppxPackageOnBuild=true `
+            /p:AppxPackageDir=AppPackages\
+
+      - name: Preparar pasta final para download (MSIX + Dependências + Certificado)
+        shell: pwsh
+        run: |
+          $outDir = "ReleaseXbox"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          Copy-Item -Path "AppPackages\*" -Destination $outDir -Recurse -Force
+          Copy-Item -Path "${{ steps.cert.outputs.cer }}" -Destination $outDir -Force
+          Get-ChildItem -Path $outDir -Recurse | Select-Object FullName, Length
+
+      - name: Publicar pacote pronto para instalar no Xbox Device Portal
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nilpedia-Xbox-DevMode-x64
+          path: ReleaseXbox/
+          retention-days: 30
