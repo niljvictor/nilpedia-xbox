@@ -96,6 +96,9 @@ namespace NilpediaXbox
         private CancellationTokenSource _activeOperationCts;
         private bool _isDialogOpen;
         private bool _isBusy;
+        private bool _isWebViewInitialized;
+        private bool _isWebViewInitializing;
+        private Exception _webViewInitException;
 
         // Estado de navegação e User-Agent real do WebView2 (mantém compatibilidade 100% com Cloudflare/Sec-CH-UA)
         private string _runtimeUserAgent = string.Empty;
@@ -151,31 +154,95 @@ namespace NilpediaXbox
 
         private async void MainPage_Loaded(object sender, RoutedEventArgs e)
         {
+            if (_isWebViewInitialized || _isWebViewInitializing)
+            {
+                return;
+            }
+
+            await InitializeWebViewWithRetryAsync();
+        }
+
+        private void Browser_CoreWebView2Initialized(
+            Microsoft.UI.Xaml.Controls.WebView2 sender,
+            Microsoft.UI.Xaml.Controls.CoreWebView2InitializedEventArgs args)
+        {
+            if (args?.Exception != null)
+            {
+                _webViewInitException = args.Exception;
+            }
+        }
+
+        private async Task InitializeWebViewWithRetryAsync()
+        {
+            if (_isWebViewInitialized || _isWebViewInitializing)
+            {
+                return;
+            }
+
+            _isWebViewInitializing = true;
+            _webViewInitException = null;
+
             try
             {
                 SetLoading(true);
-                await Browser.EnsureCoreWebView2Async();
 
-                var core = Browser.CoreWebView2;
-                core.Settings.IsStatusBarEnabled = false;
-                core.Settings.AreDefaultContextMenusEnabled = true;
-                core.Settings.AreDevToolsEnabled = false;
-                core.Settings.IsScriptEnabled = true;
-                core.Settings.AreDefaultScriptDialogsEnabled = true;
-                core.Settings.IsWebMessageEnabled = true;
+                // Captura a exceção real do WinUI 2.8 caso EnsureCoreWebView2Async retorne com CoreWebView2 == null
+                Browser.CoreWebView2Initialized -= Browser_CoreWebView2Initialized;
+                Browser.CoreWebView2Initialized += Browser_CoreWebView2Initialized;
 
-                // NÃO sobrescreve core.Settings.UserAgent com versão fixa!
-                // Manter o User-Agent nativo do Edge/WebView2 preserva o alinhamento com Sec-CH-UA e evita bloqueios do Cloudflare.
-                try
+                // Até 2 tentativas automáticas para evitar falhas transitórias de inicialização no Xbox Dev Mode
+                for (int attempt = 1; attempt <= 2; attempt++)
                 {
-                    if (!string.IsNullOrWhiteSpace(core.Settings.UserAgent))
+                    _webViewInitException = null;
+                    await Browser.EnsureCoreWebView2Async();
+
+                    if (Browser.CoreWebView2 != null)
                     {
-                        _runtimeUserAgent = core.Settings.UserAgent;
+                        break;
+                    }
+
+                    if (attempt < 2)
+                    {
+                        await Task.Delay(800);
                     }
                 }
-                catch
+
+                var core = Browser.CoreWebView2;
+                if (core == null)
                 {
-                    // Será capturado via navigator.userAgent na primeira navegação
+                    string realCause = _webViewInitException != null
+                        ? $"{_webViewInitException.Message} (0x{_webViewInitException.HResult:X8})"
+                        : "O Xbox não permitiu iniciar o motor Edge WebView2 (CoreWebView2 retornou nulo).";
+
+                    throw new InvalidOperationException(
+                        $"{realCause}
+
+" +
+                        "Verifique no Dev Home do Xbox:
+" +
+                        "1. Pressione o botão View no ícone do Nilpédia - View details - App type deve estar em 'App' (NUNCA em 'Game').
+" +
+                        "2. Após trocar para 'App', reinicie o console (Restart console) antes de abrir o aplicativo.");
+                }
+
+                var settings = core.Settings;
+                if (settings != null)
+                {
+                    TryApplySetting(() => settings.IsStatusBarEnabled = false);
+                    TryApplySetting(() => settings.AreDefaultContextMenusEnabled = true);
+                    TryApplySetting(() => settings.AreDevToolsEnabled = false);
+                    TryApplySetting(() => settings.IsScriptEnabled = true);
+                    TryApplySetting(() => settings.AreDefaultScriptDialogsEnabled = true);
+                    TryApplySetting(() => settings.IsWebMessageEnabled = true);
+
+                    // NÃO sobrescreve settings.UserAgent com versão fixa para manter alinhamento com Sec-CH-UA / Cloudflare
+                    TryApplySetting(() =>
+                    {
+                        if (!string.IsNullOrWhiteSpace(settings.UserAgent))
+                        {
+                            _runtimeUserAgent = settings.UserAgent;
+                        }
+                    });
                 }
 
                 core.NavigationStarting += Core_NavigationStarting;
@@ -184,18 +251,55 @@ namespace NilpediaXbox
                 core.DownloadStarting += Core_DownloadStarting;
                 core.WebResourceResponseReceived += Core_WebResourceResponseReceived;
 
+                _isWebViewInitialized = true;
                 core.Navigate(NilpediaUrl);
             }
             catch (Exception ex)
             {
                 SetLoading(false);
-                var dlg = new ContentDialog
+                _isDialogOpen = true;
+                ContentDialogResult res = ContentDialogResult.None;
+                try
                 {
-                    Title = "Erro ao iniciar o WebView2",
-                    Content = $"Não foi possível inicializar o navegador interno: {ex.Message}",
-                    CloseButtonText = "OK"
-                };
-                await dlg.ShowAsync();
+                    var dlg = new ContentDialog
+                    {
+                        Title = "Erro ao iniciar o WebView2",
+                        Content = $"Não foi possível inicializar o navegador interno:
+
+{ex.Message}",
+                        PrimaryButtonText = "Tentar Novamente",
+                        CloseButtonText = "Fechar",
+                        DefaultButton = ContentDialogButton.Primary
+                    };
+                    res = await dlg.ShowAsync();
+                }
+                finally
+                {
+                    _isDialogOpen = false;
+                }
+
+                if (res == ContentDialogResult.Primary)
+                {
+                    _isWebViewInitializing = false;
+                    await InitializeWebViewWithRetryAsync();
+                    return;
+                }
+            }
+            finally
+            {
+                _isWebViewInitializing = false;
+            }
+        }
+
+        private static void TryApplySetting(Action applyAction)
+        {
+            try
+            {
+                applyAction();
+            }
+            catch
+            {
+                // Ignora configuração não suportada pela versão do runtime WebView2 do console
             }
         }
 
