@@ -9,7 +9,7 @@
   <Identity
     Name="Nilpedia.RetroGames.Xbox"
     Publisher="CN=NilpediaXbox"
-    Version="1.0.1.0" />
+    Version="1.0.3.0" />
 
   <mp:PhoneIdentity
     PhoneProductId="a8c4e5d2-7b3f-4f91-9a2e-6e3d4b1c8f20"
@@ -37,7 +37,7 @@
         DisplayName="Nilpédia RetroGames"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png"
-        Description="Nilpédia RetroGames no Xbox Dev Mode com navegação online e downloads direto para o USB/SSD."
+        Description="Nilpédia RetroGames no Xbox Dev Mode com navegação online, downloads direto para o USB/SSD e extração integrada de ZIP/RAR/7Z."
         BackgroundColor="#0C0D0C">
         <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" Square310x310Logo="Assets\Square310x310Logo.png" Square71x71Logo="Assets\Square71x71Logo.png">
           <uap:ShowNameOnTiles>

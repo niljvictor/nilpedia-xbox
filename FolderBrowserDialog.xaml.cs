@@ -9,13 +9,39 @@ using Windows.UI.Xaml.Controls;
 
 namespace NilpediaXbox
 {
+    public enum FolderDialogMode
+    {
+        DownloadDestination,
+        SelectArchiveToExtract
+    }
+
+    public sealed class BrowserListItem
+    {
+        public string Name { get; set; }
+        public string FullPath { get; set; }
+        public bool IsDirectory { get; set; }
+        public string DisplayText { get; set; }
+        public string SubText { get; set; }
+
+        public override string ToString()
+        {
+            return DisplayText ?? Name ?? string.Empty;
+        }
+    }
+
     public sealed partial class FolderBrowserDialog : ContentDialog
     {
         private const string LastFolderSettingKey = "Nilpedia_LastDownloadFolder";
 
+        public FolderDialogMode DialogMode { get; }
         public string SelectedFolderPath { get; private set; }
         public StorageFolder SelectedStorageFolder { get; private set; }
         public string SelectedFileName { get; private set; }
+        public string SelectedArchiveFilePath { get; private set; }
+
+        public bool AutoExtractAfterDownload { get; private set; }
+        public bool DeleteArchiveAfterExtract { get; private set; }
+        public bool ExtractIntoSubfolder { get; private set; }
 
         private string _currentPath = string.Empty;
         private StorageFolder _currentStorageFolder;
@@ -30,15 +56,51 @@ namespace NilpediaXbox
             "Config.Msi"
         };
 
+        // Construtor 1: Escolher pasta de destino para download (com opções de extração para .zip/.rar/.7z)
         public FolderBrowserDialog(string suggestedFileName, long? totalBytes)
         {
             this.InitializeComponent();
+            DialogMode = FolderDialogMode.DownloadDestination;
 
-            FileNameBox.Text = SanitizeFileName(suggestedFileName);
+            string safeName = SanitizeFileName(suggestedFileName);
+            FileNameBox.Text = safeName;
+
             string sizeLabel = totalBytes.HasValue && totalBytes.Value > 0
                 ? $" ({FormatBytes(totalBytes.Value)})"
                 : string.Empty;
+
+            this.Title = "Escolher Pasta de Destino (USB / SSD)";
+            this.PrimaryButtonText = "Salvar Nesta Pasta";
             FileInfoText.Text = $"Escolha a pasta no USB/SSD para salvar{sizeLabel}:";
+
+            FileNamePanel.Visibility = Visibility.Visible;
+            SelectedArchivePanel.Visibility = Visibility.Collapsed;
+            UpdateArchiveOptionsVisibility(safeName);
+
+            this.Loaded += FolderBrowserDialog_Loaded;
+        }
+
+        // Construtor 2: Navegar no USB/SSD e escolher um arquivo .zip/.rar/.7z já salvo para extrair
+        public FolderBrowserDialog()
+        {
+            this.InitializeComponent();
+            DialogMode = FolderDialogMode.SelectArchiveToExtract;
+
+            this.Title = "Extrair Arquivo Compactado no USB / SSD";
+            this.PrimaryButtonText = "Extrair Arquivo";
+            FileInfoText.Text = "Navegue pelas pastas do USB/SSD e clique em um arquivo .zip, .rar ou .7z para extrair:";
+
+            FileNamePanel.Visibility = Visibility.Collapsed;
+            BtnNewFolder.Visibility = Visibility.Collapsed;
+            SelectedArchivePanel.Visibility = Visibility.Visible;
+            ExtractOptionsPanel.Visibility = Visibility.Visible;
+
+            ChkAutoExtract.Visibility = Visibility.Collapsed;
+            ExtractHintText.Text = "Os arquivos serão extraídos na mesma pasta onde o compactado está salvo (ou em uma subpasta se marcar abaixo).";
+            ChkDeleteArchive.IsEnabled = true;
+            ChkCreateSubfolder.IsEnabled = true;
+            ChkDeleteArchive.Margin = new Thickness(0);
+            ChkCreateSubfolder.Margin = new Thickness(0);
 
             this.Loaded += FolderBrowserDialog_Loaded;
         }
@@ -46,6 +108,38 @@ namespace NilpediaXbox
         private async void FolderBrowserDialog_Loaded(object sender, RoutedEventArgs e)
         {
             await LoadAvailableDrivesAsync();
+        }
+
+        private void FileNameBox_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            if (DialogMode == FolderDialogMode.DownloadDestination)
+            {
+                UpdateArchiveOptionsVisibility(FileNameBox.Text);
+            }
+        }
+
+        private void UpdateArchiveOptionsVisibility(string fileName)
+        {
+            bool isArchive = ArchiveExtractor.IsSupportedArchive(fileName);
+            ExtractOptionsPanel.Visibility = isArchive ? Visibility.Visible : Visibility.Collapsed;
+            if (!isArchive)
+            {
+                ChkAutoExtract.IsChecked = false;
+                ChkDeleteArchive.IsChecked = false;
+                ChkCreateSubfolder.IsChecked = false;
+            }
+        }
+
+        private void ChkAutoExtract_Changed(object sender, RoutedEventArgs e)
+        {
+            bool enabled = ChkAutoExtract.IsChecked == true;
+            ChkDeleteArchive.IsEnabled = enabled;
+            ChkCreateSubfolder.IsEnabled = enabled;
+            if (!enabled)
+            {
+                ChkDeleteArchive.IsChecked = false;
+                ChkCreateSubfolder.IsChecked = false;
+            }
         }
 
         private async Task LoadAvailableDrivesAsync()
@@ -90,14 +184,14 @@ namespace NilpediaXbox
                 }
             }
 
-            // 3. Fallback seguro caso nenhum USB esteja conectado: pasta local do app
+            // 3. Fallback seguro caso nenhum USB esteja conectado
             string localDownloads = Path.Combine(ApplicationData.Current.LocalFolder.Path, "Downloads");
             try { Directory.CreateDirectory(localDownloads); } catch { }
 
             if (detectedPaths.Count == 0)
             {
                 detectedPaths.Add(localDownloads);
-                ShowError("Nenhum pendrive/SSD USB detectado. Conecte seu SSD em NTFS (com permissão ALL APPLICATION PACKAGES) ou salve na pasta interna temporária.");
+                ShowError("Nenhum pendrive/SSD USB detectado. Conecte seu SSD em NTFS (com permissão ALL APPLICATION PACKAGES) ou use a pasta interna temporária.");
             }
             else
             {
@@ -126,7 +220,7 @@ namespace NilpediaXbox
                 DrivesPanel.Children.Add(btn);
             }
 
-            // Carrega atalho da última pasta escolhida (sem nunca pular a escolha do usuário)
+            // Carrega atalho da última pasta escolhida
             object savedObj;
             if (ApplicationData.Current.LocalSettings.Values.TryGetValue(LastFolderSettingKey, out savedObj)
                 && savedObj is string savedPath
@@ -139,7 +233,6 @@ namespace NilpediaXbox
                 return;
             }
 
-            // Preferência inicial: se existir pasta Games na primeira unidade USB, abre nela
             string firstDrive = detectedPaths[0];
             string gamesSub = Path.Combine(firstDrive, "Games");
             if (Directory.Exists(gamesSub))
@@ -157,7 +250,7 @@ namespace NilpediaXbox
         private async Task NavigateToFolderAsync(string path, StorageFolder knownFolder)
         {
             HideError();
-            List<string> subDirs = null;
+            var items = new List<BrowserListItem>();
             StorageFolder resolvedFolder = knownFolder;
 
             if (resolvedFolder == null)
@@ -172,28 +265,100 @@ namespace NilpediaXbox
                 }
             }
 
-            // Tenta listar via Directory (mais rápido em NTFS com ALL APPLICATION PACKAGES)
+            // 1. Carrega subpastas
             try
             {
-                subDirs = Directory.GetDirectories(path)
+                var subDirs = Directory.GetDirectories(path)
                     .Select(Path.GetFileName)
                     .Where(name => !string.IsNullOrWhiteSpace(name) && !HiddenSystemFolders.Contains(name))
-                    .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
-                    .ToList();
+                    .OrderBy(name => name, StringComparer.OrdinalIgnoreCase);
+
+                foreach (string dirName in subDirs)
+                {
+                    items.Add(new BrowserListItem
+                    {
+                        Name = dirName,
+                        FullPath = Path.Combine(path, dirName),
+                        IsDirectory = true,
+                        DisplayText = $"📁 {dirName}",
+                        SubText = "Pasta"
+                    });
+                }
+
+                // No modo Extrair USB, também lista arquivos .zip, .rar e .7z da pasta atual
+                if (DialogMode == FolderDialogMode.SelectArchiveToExtract)
+                {
+                    var archives = Directory.GetFiles(path)
+                        .Where(ArchiveExtractor.IsSupportedArchive)
+                        .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase);
+
+                    foreach (string filePath in archives)
+                    {
+                        string fName = Path.GetFileName(filePath);
+                        string sizeText = string.Empty;
+                        try
+                        {
+                            var fi = new FileInfo(filePath);
+                            sizeText = FormatBytes(fi.Length);
+                        }
+                        catch { }
+
+                        items.Add(new BrowserListItem
+                        {
+                            Name = fName,
+                            FullPath = filePath,
+                            IsDirectory = false,
+                            DisplayText = $"📦 {fName}",
+                            SubText = sizeText
+                        });
+                    }
+                }
             }
             catch (UnauthorizedAccessException)
             {
-                // Fallback via WinRT StorageFolder (usa o broker oficial removableStorage do Xbox)
                 if (resolvedFolder != null)
                 {
                     try
                     {
                         var folders = await resolvedFolder.GetFoldersAsync();
-                        subDirs = folders
-                            .Select(f => f.Name)
-                            .Where(name => !string.IsNullOrWhiteSpace(name) && !HiddenSystemFolders.Contains(name))
-                            .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
-                            .ToList();
+                        foreach (var f in folders.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase))
+                        {
+                            if (!HiddenSystemFolders.Contains(f.Name))
+                            {
+                                items.Add(new BrowserListItem
+                                {
+                                    Name = f.Name,
+                                    FullPath = f.Path,
+                                    IsDirectory = true,
+                                    DisplayText = $"📁 {f.Name}",
+                                    SubText = "Pasta"
+                                });
+                            }
+                        }
+
+                        if (DialogMode == FolderDialogMode.SelectArchiveToExtract)
+                        {
+                            var files = await resolvedFolder.GetFilesAsync();
+                            foreach (var file in files.Where(x => ArchiveExtractor.IsSupportedArchive(x.Name)).OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase))
+                            {
+                                string sizeText = string.Empty;
+                                try
+                                {
+                                    var props = await file.GetBasicPropertiesAsync();
+                                    sizeText = FormatBytes((long)props.Size);
+                                }
+                                catch { }
+
+                                items.Add(new BrowserListItem
+                                {
+                                    Name = file.Name,
+                                    FullPath = file.Path,
+                                    IsDirectory = false,
+                                    DisplayText = $"📦 {file.Name}",
+                                    SubText = sizeText
+                                });
+                            }
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -216,9 +381,20 @@ namespace NilpediaXbox
             _currentPath = path;
             _currentStorageFolder = resolvedFolder;
             CurrentPathText.Text = _currentPath;
-            FoldersListView.ItemsSource = subDirs;
-            EmptyFolderHint.Visibility = subDirs.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            FoldersListView.ItemsSource = items;
 
+            if (DialogMode == FolderDialogMode.SelectArchiveToExtract)
+            {
+                SelectedArchiveFilePath = null;
+                SelectedArchiveText.Text = "Clique em um arquivo 📦 .zip, .rar ou .7z na lista acima para extrair.";
+                EmptyFolderHint.Text = "Nenhuma pasta ou arquivo .zip / .rar / .7z encontrado aqui.";
+            }
+            else
+            {
+                EmptyFolderHint.Text = "Nenhuma subpasta aqui. Você pode salvar diretamente nesta pasta ou criar uma nova.";
+            }
+
+            EmptyFolderHint.Visibility = items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             UpdateFreeSpaceInfo(_currentPath);
         }
 
@@ -232,7 +408,7 @@ namespace NilpediaXbox
                     var di = new DriveInfo(root);
                     if (di.IsReady)
                     {
-                        FreeSpaceText.Text = $"Espaço livre em {root}: {FormatBytes(Math.Max(0L, di.AvailableFreeSpace))}";
+                        FreeSpaceText.Text = $"Livre em {root}: {FormatBytes(Math.Max(0L, di.AvailableFreeSpace))}";
                         return;
                     }
                 }
@@ -246,15 +422,23 @@ namespace NilpediaXbox
 
         private async void FoldersListView_ItemClick(object sender, ItemClickEventArgs e)
         {
-            if (e.ClickedItem is string folderName && !string.IsNullOrWhiteSpace(_currentPath))
+            var clicked = e.ClickedItem as BrowserListItem;
+            if (clicked == null || string.IsNullOrWhiteSpace(_currentPath)) return;
+
+            if (clicked.IsDirectory)
             {
-                string nextPath = Path.Combine(_currentPath, folderName);
                 StorageFolder childFolder = null;
                 if (_currentStorageFolder != null)
                 {
-                    try { childFolder = await _currentStorageFolder.GetFolderAsync(folderName); } catch { }
+                    try { childFolder = await _currentStorageFolder.GetFolderAsync(clicked.Name); } catch { }
                 }
-                await NavigateToFolderAsync(nextPath, childFolder);
+                await NavigateToFolderAsync(clicked.FullPath, childFolder);
+            }
+            else if (DialogMode == FolderDialogMode.SelectArchiveToExtract)
+            {
+                HideError();
+                SelectedArchiveFilePath = clicked.FullPath;
+                SelectedArchiveText.Text = $"Selecionado para extrair: 📦 {clicked.Name} ({clicked.SubText})";
             }
         }
 
@@ -274,7 +458,7 @@ namespace NilpediaXbox
             }
             catch
             {
-                // Já está na raiz da unidade
+                // Já está na raiz
             }
         }
 
@@ -348,30 +532,60 @@ namespace NilpediaXbox
 
                 if (string.IsNullOrWhiteSpace(_currentPath))
                 {
-                    ShowError("Selecione uma pasta válida antes de salvar.");
+                    ShowError("Selecione uma pasta válida antes de continuar.");
                     args.Cancel = true;
                     return;
                 }
 
-                string cleanFile = SanitizeFileName(FileNameBox.Text);
-                if (string.IsNullOrWhiteSpace(cleanFile))
+                if (DialogMode == FolderDialogMode.SelectArchiveToExtract)
                 {
-                    ShowError("Informe um nome de arquivo válido.");
-                    args.Cancel = true;
-                    return;
-                }
+                    if (string.IsNullOrWhiteSpace(SelectedArchiveFilePath) || !File.Exists(SelectedArchiveFilePath))
+                    {
+                        ShowError("Clique primeiro em um arquivo 📦 .zip, .rar ou .7z na lista acima.");
+                        args.Cancel = true;
+                        return;
+                    }
 
-                string writeError = await TestDirectoryWritableAsync(_currentPath, _currentStorageFolder);
-                if (!string.IsNullOrEmpty(writeError))
+                    string writeErrorExtract = await TestDirectoryWritableAsync(_currentPath, _currentStorageFolder);
+                    if (!string.IsNullOrEmpty(writeErrorExtract))
+                    {
+                        ShowError(writeErrorExtract);
+                        args.Cancel = true;
+                        return;
+                    }
+
+                    SelectedFolderPath = _currentPath;
+                    SelectedStorageFolder = _currentStorageFolder;
+                    SelectedFileName = Path.GetFileName(SelectedArchiveFilePath);
+                    AutoExtractAfterDownload = true;
+                    DeleteArchiveAfterExtract = ChkDeleteArchive.IsChecked == true;
+                    ExtractIntoSubfolder = ChkCreateSubfolder.IsChecked == true;
+                }
+                else
                 {
-                    ShowError(writeError);
-                    args.Cancel = true;
-                    return;
-                }
+                    string cleanFile = SanitizeFileName(FileNameBox.Text);
+                    if (string.IsNullOrWhiteSpace(cleanFile))
+                    {
+                        ShowError("Informe um nome de arquivo válido.");
+                        args.Cancel = true;
+                        return;
+                    }
 
-                SelectedFolderPath = _currentPath;
-                SelectedStorageFolder = _currentStorageFolder;
-                SelectedFileName = cleanFile;
+                    string writeError = await TestDirectoryWritableAsync(_currentPath, _currentStorageFolder);
+                    if (!string.IsNullOrEmpty(writeError))
+                    {
+                        ShowError(writeError);
+                        args.Cancel = true;
+                        return;
+                    }
+
+                    SelectedFolderPath = _currentPath;
+                    SelectedStorageFolder = _currentStorageFolder;
+                    SelectedFileName = cleanFile;
+                    AutoExtractAfterDownload = ArchiveExtractor.IsSupportedArchive(cleanFile) && ChkAutoExtract.IsChecked == true;
+                    DeleteArchiveAfterExtract = AutoExtractAfterDownload && ChkDeleteArchive.IsChecked == true;
+                    ExtractIntoSubfolder = AutoExtractAfterDownload && ChkCreateSubfolder.IsChecked == true;
+                }
 
                 try
                 {
@@ -379,7 +593,7 @@ namespace NilpediaXbox
                 }
                 catch
                 {
-                    // Não bloqueia o download se falhar ao salvar preferência
+                    // Não bloqueia se falhar ao salvar preferência
                 }
             }
             finally
@@ -411,7 +625,7 @@ namespace NilpediaXbox
                     }
                     catch
                     {
-                        // Continua para mensagem de erro abaixo
+                        // Continua para mensagem abaixo
                     }
                 }
                 return "Sem permissão de gravação nesta pasta! Verifique se o SSD está em NTFS com permissão total para 'ALL APPLICATION PACKAGES' (*S-1-15-2-1).";

@@ -19,31 +19,32 @@ namespace NilpediaXbox
     public sealed partial class MainPage : Page
     {
         private const string NilpediaUrl = "https://nilpedia-retrogames.web.app/";
-        private const string DesktopUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
+        private const string FallbackUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
 
         private static readonly HttpClient SharedHttpClient = CreateHttpClient();
 
+        // Extensões inequívocas de ROMs, ISOs e arquivos compactados
         private static readonly HashSet<string> DirectDownloadExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            ".zip", ".7z", ".rar", ".gz", ".tar", ".xz", ".bz2",
-            ".iso", ".chd", ".rvz", ".cso", ".pbp", ".bin", ".cue", ".gdi", ".cdi", ".img", ".mdf", ".mds", ".nrg", ".wbfs", ".gcm", ".wia", ".nkit",
+            ".zip", ".7z", ".rar", ".tar", ".xz", ".bz2",
+            ".iso", ".chd", ".rvz", ".cso", ".pbp", ".cue", ".gdi", ".cdi", ".mdf", ".mds", ".nrg", ".wbfs", ".gcm", ".wia", ".nkit",
             ".nes", ".fds", ".sfc", ".smc", ".gb", ".gbc", ".gba", ".n64", ".z64", ".v64", ".nds", ".3ds", ".cci", ".cia", ".vb",
-            ".sms", ".gg", ".md", ".gen", ".smd", ".32x", ".pce", ".sgx", ".ws", ".wsc", ".ngp", ".ngc", ".a26", ".rom",
+            ".sms", ".gen", ".smd", ".32x", ".pce", ".sgx", ".ws", ".wsc", ".ngp", ".ngc", ".a26",
             ".msix", ".msixbundle", ".appx", ".appxbundle", ".apk", ".vpk", ".pkg", ".nsp", ".xci", ".wad", ".xex", ".xiso",
-            ".bps", ".ips", ".xdelta", ".srm", ".sav", ".cfg"
+            ".bps", ".ips", ".xdelta"
         };
 
-        private static readonly string[] BinaryDownloadMimePrefixes =
+        // MIME types estritos de arquivo para download
+        private static readonly string[] StrictDownloadMimePrefixes =
         {
             "application/zip",
             "application/x-zip",
+            "application/x-zip-compressed",
             "application/x-7z-compressed",
             "application/x-rar-compressed",
             "application/vnd.rar",
             "application/x-iso9660-image",
             "application/x-compressed",
-            "application/x-gzip",
-            "application/gzip",
             "application/x-tar",
             "application/msix",
             "application/vns.ms-appx",
@@ -52,12 +53,77 @@ namespace NilpediaXbox
             "application/x-download"
         };
 
-        private CancellationTokenSource _activeDownloadCts;
+        // MIME types de páginas e sub-recursos web que nunca devem disparar a janela de salvar
+        private static readonly string[] IgnoredWebMimePrefixes =
+        {
+            "text/",
+            "image/",
+            "font/",
+            "audio/",
+            "video/",
+            "application/javascript",
+            "application/x-javascript",
+            "application/ecmascript",
+            "application/json",
+            "application/ld+json",
+            "application/xml",
+            "application/xhtml",
+            "application/wasm",
+            "application/pdf",
+            "application/x-www-form-urlencoded",
+            "application/font-",
+            "application/vnd.ms-fontobject",
+            "multipart/"
+        };
+
+        // Domínios de navegação/busca onde nunca devemos interceptar antes da resposta real do servidor
+        private static readonly string[] NonDownloadHosts =
+        {
+            "nilpedia-retrogames.web.app",
+            "google.com",
+            "www.google.com",
+            "youtube.com",
+            "www.youtube.com",
+            "m.youtube.com",
+            "youtu.be",
+            "challenges.cloudflare.com",
+            "cloudflare.com",
+            "hcaptcha.com",
+            "recaptcha.net"
+        };
+
+        // Estado de operação atual (download ou extração)
+        private CancellationTokenSource _activeOperationCts;
         private bool _isDialogOpen;
-        private bool _isDownloading;
+        private bool _isBusy;
+
+        // Estado de navegação e User-Agent real do WebView2 (mantém compatibilidade 100% com Cloudflare/Sec-CH-UA)
+        private string _runtimeUserAgent = string.Empty;
         private string _lastTriggeredDownloadUrl = string.Empty;
         private DateTime _lastTriggeredDownloadUtc = DateTime.MinValue;
         private string _lastKnownPageUrl = NilpediaUrl;
+        private string _pendingNavigationUri = string.Empty;
+
+        // Estado para botão "Extrair Agora" pós-download
+        private string _lastDownloadedArchivePath;
+        private string _lastDownloadedFolderPath;
+        private StorageFolder _lastDownloadedStorageFolder;
+
+        // Estado para botão "Tentar Novamente" após verificação Cloudflare
+        private PendingRetryInfo _pendingRetry;
+
+        private sealed class PendingRetryInfo
+        {
+            public string DownloadUrl { get; set; }
+            public string RefererUrl { get; set; }
+            public string TargetFolderPath { get; set; }
+            public StorageFolder TargetStorageFolder { get; set; }
+            public string TargetFileName { get; set; }
+            public bool AllowServerFilenameOverride { get; set; }
+            public bool AutoExtract { get; set; }
+            public bool DeleteArchiveAfterExtract { get; set; }
+            public bool ExtractIntoSubfolder { get; set; }
+        }
 
         public MainPage()
         {
@@ -72,16 +138,15 @@ namespace NilpediaXbox
             {
                 AllowAutoRedirect = true,
                 MaxAutomaticRedirections = 10,
-                AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
+                AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+                UseCookies = false // Cookies são enviados explicitamente via CookieManager do WebView2 (inclui cf_clearance)
             };
 
-            // Timeout infinito para ROMs grandes (PS2/Wii/GC de vários GB); o cancelamento é controlado por CancellationTokenSource
-            var client = new HttpClient(handler)
+            // Timeout infinito para ROMs grandes (PS2/Wii/GC de vários GB); cancelamento via CancellationTokenSource
+            return new HttpClient(handler)
             {
                 Timeout = Timeout.InfiniteTimeSpan
             };
-            client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", DesktopUserAgent);
-            return client;
         }
 
         private async void MainPage_Loaded(object sender, RoutedEventArgs e)
@@ -95,15 +160,22 @@ namespace NilpediaXbox
                 core.Settings.IsStatusBarEnabled = false;
                 core.Settings.AreDefaultContextMenusEnabled = true;
                 core.Settings.AreDevToolsEnabled = false;
+                core.Settings.IsScriptEnabled = true;
+                core.Settings.AreDefaultScriptDialogsEnabled = true;
+                core.Settings.IsWebMessageEnabled = true;
 
-                // Disfarça o User-Agent como Edge Desktop para evitar sites bloquearem o Xbox
+                // NÃO sobrescreve core.Settings.UserAgent com versão fixa!
+                // Manter o User-Agent nativo do Edge/WebView2 preserva o alinhamento com Sec-CH-UA e evita bloqueios do Cloudflare.
                 try
                 {
-                    core.Settings.UserAgent = DesktopUserAgent;
+                    if (!string.IsNullOrWhiteSpace(core.Settings.UserAgent))
+                    {
+                        _runtimeUserAgent = core.Settings.UserAgent;
+                    }
                 }
                 catch
                 {
-                    // Ignora caso a versão do runtime não permita sobrescrever UserAgent
+                    // Será capturado via navigator.userAgent na primeira navegação
                 }
 
                 core.NavigationStarting += Core_NavigationStarting;
@@ -144,7 +216,16 @@ namespace NilpediaXbox
                 return;
             }
 
-            // CAMADA 1: Intercepta links diretos de ROMs/arquivos ANTES do WebView2 tentar baixar (evita o bloqueio do Xbox)
+            // Nunca interfere em rotas de verificação do Cloudflare / Turnstile / Captcha
+            if (IsChallengeOrVerificationUrl(args.Uri))
+            {
+                _pendingNavigationUri = args.Uri;
+                SetLoading(true);
+                AddressText.Text = args.Uri;
+                return;
+            }
+
+            // CAMADA 1: Intercepta apenas links diretos inequívocos de ROMs/arquivos compactados
             if (IsDirectDownloadUrl(args.Uri))
             {
                 args.Cancel = true;
@@ -154,30 +235,74 @@ namespace NilpediaXbox
                 return;
             }
 
+            _pendingNavigationUri = args.Uri;
             SetLoading(true);
             AddressText.Text = args.Uri;
         }
 
-        private void Core_NavigationCompleted(CoreWebView2 sender, CoreWebView2NavigationCompletedEventArgs args)
+        private async void Core_NavigationCompleted(CoreWebView2 sender, CoreWebView2NavigationCompletedEventArgs args)
         {
+            _pendingNavigationUri = string.Empty;
             SetLoading(false);
             UpdateNavigationButtons();
+
             if (!string.IsNullOrWhiteSpace(sender.Source))
             {
                 AddressText.Text = sender.Source;
                 _lastKnownPageUrl = sender.Source;
             }
+
+            // Captura uma vez o User-Agent real emitido pelo Chromium do Xbox para usar o mesmo no HttpClient (compatibilidade cf_clearance)
+            if (string.IsNullOrWhiteSpace(_runtimeUserAgent))
+            {
+                await CaptureRuntimeUserAgentAsync(sender);
+            }
+        }
+
+        private async Task CaptureRuntimeUserAgentAsync(CoreWebView2 core)
+        {
+            try
+            {
+                string raw = await core.ExecuteScriptAsync("navigator.userAgent");
+                if (!string.IsNullOrWhiteSpace(raw))
+                {
+                    string cleaned = raw.Trim();
+                    if (cleaned.Length >= 2 && cleaned.StartsWith("\"") && cleaned.EndsWith("\""))
+                    {
+                        cleaned = cleaned.Substring(1, cleaned.Length - 2).Replace("\\\"", "\"");
+                    }
+                    if (!string.IsNullOrWhiteSpace(cleaned))
+                    {
+                        _runtimeUserAgent = cleaned;
+                    }
+                }
+            }
+            catch
+            {
+                // Mantém fallback se falhar
+            }
+        }
+
+        private string GetEffectiveUserAgent()
+        {
+            return !string.IsNullOrWhiteSpace(_runtimeUserAgent) ? _runtimeUserAgent : FallbackUserAgent;
         }
 
         private void Core_NewWindowRequested(CoreWebView2 sender, CoreWebView2NewWindowRequestedEventArgs args)
         {
+            // Permite que verificações Cloudflare / Turnstile abram popups normalmente se necessário
+            if (IsChallengeOrVerificationUrl(args.Uri))
+            {
+                return;
+            }
+
             args.Handled = true;
             if (!IsAllowedWebUri(args.Uri))
             {
                 return;
             }
 
-            // CAMADA 2: Se o link target="_blank" já for um arquivo direto, inicia o motor próprio em C# na hora
+            // CAMADA 2: Link target="_blank" que já aponta diretamente para uma ROM/arquivo compactado
             if (IsDirectDownloadUrl(args.Uri))
             {
                 string referer = !string.IsNullOrWhiteSpace(sender.Source) ? sender.Source : _lastKnownPageUrl;
@@ -190,12 +315,12 @@ namespace NilpediaXbox
 
         private void Core_DownloadStarting(CoreWebView2 sender, CoreWebView2DownloadStartingEventArgs args)
         {
-            // CAMADA 3: Cancela sempre o gerenciador nativo do Edge (bloqueado no Xbox) e transfere para o motor C# HttpClient
+            // CAMADA 3 (principal): O Chromium só dispara este evento quando recebe um arquivo real de download
             args.Cancel = true;
             args.Handled = true;
 
             string downloadUri = args.DownloadOperation?.Uri;
-            if (!IsAllowedWebUri(downloadUri))
+            if (!IsAllowedWebUri(downloadUri) || IsChallengeOrVerificationUrl(downloadUri))
             {
                 return;
             }
@@ -212,7 +337,7 @@ namespace NilpediaXbox
 
         private void Core_WebResourceResponseReceived(CoreWebView2 sender, CoreWebView2WebResourceResponseReceivedEventArgs args)
         {
-            // CAMADA 4: Captura links dinâmicos sem extensão (ex: download.php?id=123) quando o servidor devolve Content-Disposition: attachment ou MIME binário
+            // CAMADA 4 (fallback estrito): Só analisa navegações reais (ignora sub-recursos, anúncios e desafios Cloudflare)
             try
             {
                 if (args?.Request == null || args.Response == null) return;
@@ -220,38 +345,92 @@ namespace NilpediaXbox
 
                 string uri = args.Request.Uri;
                 if (!IsAllowedWebUri(uri)) return;
+                if (IsChallengeOrVerificationUrl(uri)) return;
                 if (args.Response.StatusCode < 200 || args.Response.StatusCode >= 300) return;
 
-                var headers = args.Response.Headers;
-                string contentDisposition = TryGetHeader(headers, "Content-Disposition");
-                string contentType = TryGetHeader(headers, "Content-Type");
-                string contentLengthRaw = TryGetHeader(headers, "Content-Length");
+                var reqHeaders = args.Request.Headers;
+                var respHeaders = args.Response.Headers;
+
+                string cfMitigated = TryGetResponseHeader(respHeaders, "cf-mitigated");
+                if (!string.IsNullOrEmpty(cfMitigated))
+                {
+                    return;
+                }
+
+                string secFetchMode = TryGetRequestHeader(reqHeaders, "Sec-Fetch-Mode");
+                string secFetchDest = TryGetRequestHeader(reqHeaders, "Sec-Fetch-Dest");
+                string acceptHeader = TryGetRequestHeader(reqHeaders, "Accept");
+
+                string contentDisposition = TryGetResponseHeader(respHeaders, "Content-Disposition");
+                string contentType = TryGetResponseHeader(respHeaders, "Content-Type");
+                string contentLengthRaw = TryGetResponseHeader(respHeaders, "Content-Length");
+
+                bool isAttachment = !string.IsNullOrEmpty(contentDisposition) &&
+                    contentDisposition.IndexOf("attachment", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                // FILTRO 1: Bloqueia 100% dos sub-recursos em segundo plano (fetch, XHR, imagens, fontes, JS, CSS, vídeos)
+                if (!string.IsNullOrEmpty(secFetchMode))
+                {
+                    if (!string.Equals(secFetchMode, "navigate", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return;
+                    }
+                }
+                else
+                {
+                    bool looksLikeNavigation = (!string.IsNullOrEmpty(acceptHeader) &&
+                                                acceptHeader.IndexOf("text/html", StringComparison.OrdinalIgnoreCase) >= 0)
+                                               || string.Equals(uri, _pendingNavigationUri, StringComparison.OrdinalIgnoreCase);
+
+                    if (!looksLikeNavigation)
+                    {
+                        return;
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(secFetchDest))
+                {
+                    bool isDocument = string.Equals(secFetchDest, "document", StringComparison.OrdinalIgnoreCase);
+                    bool isIframeDownload = string.Equals(secFetchDest, "iframe", StringComparison.OrdinalIgnoreCase) && isAttachment;
+                    if (!isDocument && !isIframeDownload)
+                    {
+                        return;
+                    }
+                }
+
+                // FILTRO 2: Nunca interrompe HTML, imagens, scripts, JSON, fontes ou mídia normal
+                if (IsIgnoredWebMime(contentType))
+                {
+                    return;
+                }
+
+                // FILTRO 3: Só abre o seletor quando há sinal inequívoco de arquivo para download
+                string dispositionFileName = ExtractFileNameFromContentDisposition(contentDisposition);
+                bool isStrictArchiveMime = IsStrictDownloadMime(contentType);
+                bool isOctetStreamFile = IsOctetStreamMime(contentType) &&
+                                         (IsDirectDownloadUrl(uri) || !string.IsNullOrWhiteSpace(dispositionFileName));
+
+                if (!isAttachment && !isStrictArchiveMime && !isOctetStreamFile)
+                {
+                    return;
+                }
 
                 long parsedLength;
                 long? contentLength = long.TryParse(contentLengthRaw, out parsedLength) && parsedLength > 0
                     ? (long?)parsedLength
                     : null;
 
-                bool isAttachment = !string.IsNullOrEmpty(contentDisposition) &&
-                    contentDisposition.IndexOf("attachment", StringComparison.OrdinalIgnoreCase) >= 0;
-
-                bool isBinaryMime = IsBinaryDownloadMime(contentType, contentLength, uri);
-
-                if (!isAttachment && !isBinaryMime)
-                {
-                    return;
-                }
-
-                string fileName = ExtractFileNameFromContentDisposition(contentDisposition);
-                if (string.IsNullOrWhiteSpace(fileName))
-                {
-                    fileName = ExtractFileNameFromUrl(uri);
-                }
+                string fileName = !string.IsNullOrWhiteSpace(dispositionFileName)
+                    ? dispositionFileName
+                    : ExtractFileNameFromUrl(uri);
 
                 string referer = !string.IsNullOrWhiteSpace(sender.Source) ? sender.Source : _lastKnownPageUrl;
 
-                // Interrompe a navegação do WebView2 para impedir o aviso de erro do Xbox
-                try { sender.Stop(); } catch { }
+                if (string.Equals(secFetchDest, "document", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(uri, _pendingNavigationUri, StringComparison.OrdinalIgnoreCase))
+                {
+                    try { sender.Stop(); } catch { }
+                }
 
                 TriggerCustomDownloadOnUi(uri, fileName, contentLength, referer);
             }
@@ -289,9 +468,9 @@ namespace NilpediaXbox
                 return;
             }
 
-            if (_isDownloading)
+            if (_isBusy)
             {
-                ShowDownloadMessage("⚠ Já existe um download em andamento. Aguarde concluir ou cancele o atual para iniciar outro.", string.Empty, true);
+                ShowStatusMessage("⚠ Já existe um download ou extração em andamento. Aguarde concluir ou cancele o atual.", string.Empty, true);
                 return;
             }
 
@@ -313,7 +492,7 @@ namespace NilpediaXbox
             }
             catch (Exception ex)
             {
-                ShowDownloadMessage($"⚠ Não foi possível abrir o seletor de pastas: {ex.Message}", string.Empty, true);
+                ShowStatusMessage($"⚠ Não foi possível abrir o seletor de pastas: {ex.Message}", string.Empty, true);
                 return;
             }
             finally
@@ -331,46 +510,59 @@ namespace NilpediaXbox
             string chosenFileName = picker.SelectedFileName;
             bool userKeptDefaultName = string.Equals(chosenFileName, FolderBrowserDialog.SanitizeFileName(initialName), StringComparison.OrdinalIgnoreCase);
 
-            await DownloadFileWithHttpClientAsync(
+            await DownloadAndOptionallyExtractAsync(
                 downloadUrl,
                 refererUrl,
                 chosenFolder,
                 chosenStorageFolder,
                 chosenFileName,
-                userKeptDefaultName);
+                userKeptDefaultName,
+                picker.AutoExtractAfterDownload,
+                picker.DeleteArchiveAfterExtract,
+                picker.ExtractIntoSubfolder);
         }
 
-        private async Task DownloadFileWithHttpClientAsync(
+        private async Task DownloadAndOptionallyExtractAsync(
             string downloadUrl,
             string refererUrl,
             string targetFolderPath,
             StorageFolder targetStorageFolder,
             string targetFileName,
-            bool allowServerFilenameOverride)
+            bool allowServerFilenameOverride,
+            bool autoExtract,
+            bool deleteArchiveAfterExtract,
+            bool extractIntoSubfolder)
         {
-            _isDownloading = true;
-            _activeDownloadCts = new CancellationTokenSource();
-            CancellationToken ct = _activeDownloadCts.Token;
+            _isBusy = true;
+            _pendingRetry = null;
+            _lastDownloadedArchivePath = null;
+            _lastDownloadedFolderPath = null;
+            _lastDownloadedStorageFolder = null;
+
+            _activeOperationCts = new CancellationTokenSource();
+            CancellationToken ct = _activeOperationCts.Token;
 
             string createdWin32Path = null;
             StorageFile createdStorageFile = null;
+            string finalSavedPath = null;
+            bool cloudflareBlocked = false;
 
-            DownloadBar.Visibility = Visibility.Visible;
-            BtnCancelDownload.Visibility = Visibility.Visible;
-            BtnHideDownloadBar.Visibility = Visibility.Collapsed;
-            DownloadProgressBar.IsIndeterminate = true;
-            DownloadProgressBar.Value = 0;
-            DownloadStatusText.Text = $"Conectando ao servidor para baixar {targetFileName}...";
-            DownloadPathText.Text = $"Pasta: {targetFolderPath}";
+            ShowActiveProgressBar($"Conectando ao servidor para baixar {targetFileName}...", $"Pasta: {targetFolderPath}", true);
 
             try
             {
-                string cookieHeader = await BuildCookieHeaderAsync(downloadUrl);
+                string effectiveUa = GetEffectiveUserAgent();
+                string cookieHeader = await BuildCombinedCookieHeaderAsync(downloadUrl, refererUrl);
 
                 using (var request = new HttpRequestMessage(HttpMethod.Get, downloadUrl))
                 {
-                    request.Headers.TryAddWithoutValidation("User-Agent", DesktopUserAgent);
-                    request.Headers.TryAddWithoutValidation("Accept", "*/*");
+                    request.Headers.TryAddWithoutValidation("User-Agent", effectiveUa);
+                    request.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+                    request.Headers.TryAddWithoutValidation("Accept-Language", "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7");
+                    request.Headers.TryAddWithoutValidation("Sec-Fetch-Dest", "document");
+                    request.Headers.TryAddWithoutValidation("Sec-Fetch-Mode", "navigate");
+                    request.Headers.TryAddWithoutValidation("Sec-Fetch-User", "?1");
+                    request.Headers.TryAddWithoutValidation("Upgrade-Insecure-Requests", "1");
 
                     if (!string.IsNullOrWhiteSpace(cookieHeader))
                     {
@@ -382,7 +574,6 @@ namespace NilpediaXbox
                         request.Headers.TryAddWithoutValidation("Referer", refererUrl);
                     }
 
-                    // Timeout apenas para a conexão inicial (35s); depois o streaming pode durar o tempo necessário sem cair
                     HttpResponseMessage response;
                     using (var connectTimeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(35)))
                     using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, connectTimeoutCts.Token))
@@ -392,16 +583,29 @@ namespace NilpediaXbox
 
                     using (response)
                     {
+                        bool isCloudflareHeader = IsCloudflareChallengeResponse(response);
+
                         if (!response.IsSuccessStatusCode)
                         {
+                            if (isCloudflareHeader || response.StatusCode == HttpStatusCode.Forbidden || response.StatusCode == HttpStatusCode.ServiceUnavailable)
+                            {
+                                cloudflareBlocked = true;
+                                SavePendingRetry(downloadUrl, refererUrl, targetFolderPath, targetStorageFolder, targetFileName, allowServerFilenameOverride, autoExtract, deleteArchiveAfterExtract, extractIntoSubfolder);
+                                OpenForCloudflareVerification(refererUrl, downloadUrl);
+                                throw new Exception($"Verificação de segurança (Cloudflare / HTTP {(int)response.StatusCode}). Complete a verificação na página acima e clique em '🔄 Tentar Novamente'.");
+                            }
+
                             throw new Exception($"Servidor recusou o download (HTTP {(int)response.StatusCode} {response.ReasonPhrase}).");
                         }
 
-                        // Evita gravar página HTML (ex: tela de captcha/Cloudflare) como se fosse uma ROM
+                        // Evita gravar página HTML (ex: tela de verificação Cloudflare/captcha) como se fosse uma ROM
                         string mediaType = response.Content.Headers.ContentType?.MediaType ?? string.Empty;
                         if (string.Equals(mediaType, "text/html", StringComparison.OrdinalIgnoreCase))
                         {
-                            throw new Exception("O link retornou uma página web (HTML) em vez do arquivo direto. Se houver botão/captcha na página, clique nele até o link final do arquivo.");
+                            cloudflareBlocked = true;
+                            SavePendingRetry(downloadUrl, refererUrl, targetFolderPath, targetStorageFolder, targetFileName, allowServerFilenameOverride, autoExtract, deleteArchiveAfterExtract, extractIntoSubfolder);
+                            OpenForCloudflareVerification(downloadUrl, refererUrl);
+                            throw new Exception("O site abriu uma página de verificação/Cloudflare em vez do arquivo direto. Passe a verificação na tela acima e clique em '🔄 Tentar Novamente'.");
                         }
 
                         // Se o servidor informou o nome real em Content-Disposition e o usuário não renomeou manualmente, aproveita o nome real
@@ -417,7 +621,7 @@ namespace NilpediaXbox
 
                         long? totalBytes = response.Content.Headers.ContentLength;
 
-                        // Abre stream de escrita no USB/SSD (tenta FileStream direto para suportar qualquer extensão no Xbox NTFS, com fallback para StorageFolder)
+                        // Abre stream de escrita no USB/SSD (FileStream direto com fallback para StorageFolder)
                         Stream outputStream = null;
                         string displayFinalPath = Path.Combine(targetFolderPath, targetFileName);
 
@@ -436,14 +640,15 @@ namespace NilpediaXbox
                             displayFinalPath = createdStorageFile.Path;
                         }
 
+                        finalSavedPath = displayFinalPath;
                         DownloadPathText.Text = $"Destino: {displayFinalPath}";
                         string finalFileName = Path.GetFileName(displayFinalPath);
 
+                        long totalRead = 0;
                         using (outputStream)
                         using (Stream networkStream = await response.Content.ReadAsStreamAsync())
                         {
                             byte[] buffer = new byte[65536];
-                            long totalRead = 0;
                             var uiTimer = Stopwatch.StartNew();
                             var speedTimer = Stopwatch.StartNew();
 
@@ -478,50 +683,257 @@ namespace NilpediaXbox
                             }
 
                             await outputStream.FlushAsync(ct);
+                        }
 
+                        // Download finalizado com sucesso! Agora decide se extrai automaticamente ou oferece o botão "Extrair Agora"
+                        bool isArchive = ArchiveExtractor.IsSupportedArchive(finalSavedPath);
+
+                        if (autoExtract && isArchive)
+                        {
+                            await RunExtractionWithProgressAsync(
+                                finalSavedPath,
+                                targetFolderPath,
+                                targetStorageFolder,
+                                extractIntoSubfolder,
+                                deleteArchiveAfterExtract,
+                                ct);
+                        }
+                        else
+                        {
                             DownloadProgressBar.IsIndeterminate = false;
                             DownloadProgressBar.Value = 100;
-                            DownloadStatusText.Text = $"✅ Concluído ({FormatBytes(totalRead)}): {finalFileName}";
+                            DownloadStatusText.Text = $"✅ Download concluído ({FormatBytes(totalRead)}): {finalFileName}";
                             BtnCancelDownload.Visibility = Visibility.Collapsed;
                             BtnHideDownloadBar.Visibility = Visibility.Visible;
+                            BtnRetryDownload.Visibility = Visibility.Collapsed;
+
+                            if (isArchive)
+                            {
+                                _lastDownloadedArchivePath = finalSavedPath;
+                                _lastDownloadedFolderPath = targetFolderPath;
+                                _lastDownloadedStorageFolder = targetStorageFolder;
+                                BtnExtractLast.Visibility = Visibility.Visible;
+                            }
+                            else
+                            {
+                                BtnExtractLast.Visibility = Visibility.Collapsed;
+                            }
                         }
                     }
                 }
             }
             catch (OperationCanceledException)
             {
-                await CleanupPartialFileAsync(createdWin32Path, createdStorageFile);
-                ShowDownloadMessage($"✖ Download cancelado: {targetFileName}", string.Empty, true);
+                if (string.IsNullOrEmpty(finalSavedPath))
+                {
+                    await CleanupPartialFileAsync(createdWin32Path, createdStorageFile);
+                    ShowStatusMessage($"✖ Download cancelado: {targetFileName}", string.Empty, true);
+                }
+                else
+                {
+                    ShowStatusMessage($"✖ Extração cancelada. O arquivo baixado permanece salvo em: {finalSavedPath}", string.Empty, true);
+                    if (ArchiveExtractor.IsSupportedArchive(finalSavedPath))
+                    {
+                        _lastDownloadedArchivePath = finalSavedPath;
+                        _lastDownloadedFolderPath = targetFolderPath;
+                        _lastDownloadedStorageFolder = targetStorageFolder;
+                        BtnExtractLast.Visibility = Visibility.Visible;
+                    }
+                }
             }
             catch (Exception ex)
             {
-                await CleanupPartialFileAsync(createdWin32Path, createdStorageFile);
-                ShowDownloadMessage($"⚠ Erro no download: {ex.Message}", $"Link: {downloadUrl}", true);
+                if (string.IsNullOrEmpty(finalSavedPath))
+                {
+                    await CleanupPartialFileAsync(createdWin32Path, createdStorageFile);
+                }
+                ShowStatusMessage($"⚠ {ex.Message}", $"Link: {downloadUrl}", true, showRetry: cloudflareBlocked);
             }
             finally
             {
-                _isDownloading = false;
-                if (_activeDownloadCts != null)
+                _isBusy = false;
+                if (_activeOperationCts != null)
                 {
-                    _activeDownloadCts.Dispose();
-                    _activeDownloadCts = null;
+                    _activeOperationCts.Dispose();
+                    _activeOperationCts = null;
                 }
             }
         }
 
-        private async Task<string> BuildCookieHeaderAsync(string targetUrl)
+        private async Task RunExtractionWithProgressAsync(
+            string archiveFilePath,
+            string destinationFolderPath,
+            StorageFolder destinationStorageFolder,
+            bool createSubfolder,
+            bool deleteArchiveAfterSuccess,
+            CancellationToken ct)
+        {
+            string archiveName = Path.GetFileName(archiveFilePath);
+            ShowActiveProgressBar($"📦 Extraindo {archiveName}...", $"Destino: {destinationFolderPath}", true);
+
+            var progress = new Progress<ExtractionProgress>(p =>
+            {
+                DownloadProgressBar.IsIndeterminate = p.TotalBytes <= 0 && p.TotalFiles <= 0;
+                DownloadProgressBar.Value = p.Percent;
+                DownloadStatusText.Text = $"📦 Extraindo ({p.ExtractedFiles}/{Math.Max(1, p.TotalFiles)}) — {p.Percent:0.0}% • {p.CurrentEntryName}";
+                DownloadPathText.Text = $"Extraído: {FormatBytes(p.ExtractedBytes)}" +
+                                        (p.TotalBytes > 0 ? $" / {FormatBytes(p.TotalBytes)}" : string.Empty) +
+                                        $" → {destinationFolderPath}";
+            });
+
+            ExtractionResult res = await ArchiveExtractor.ExtractArchiveAsync(
+                archiveFilePath,
+                destinationFolderPath,
+                destinationStorageFolder,
+                createSubfolder,
+                deleteArchiveAfterSuccess,
+                progress,
+                ct);
+
+            string deletedNote = res.SourceArchiveDeleted ? " • Compactado removido" : string.Empty;
+            string itemLabel = res.FilesExtracted == 1
+                ? res.FirstExtractedFileName
+                : $"{res.FilesExtracted} arquivos";
+
+            DownloadProgressBar.IsIndeterminate = false;
+            DownloadProgressBar.Value = 100;
+            DownloadStatusText.Text = $"✅ Extraído com sucesso ({FormatBytes(res.BytesExtracted)}): {itemLabel}{deletedNote}";
+            DownloadPathText.Text = $"Pasta: {res.DestinationDirectory}";
+            BtnCancelDownload.Visibility = Visibility.Collapsed;
+            BtnHideDownloadBar.Visibility = Visibility.Visible;
+            BtnExtractLast.Visibility = Visibility.Collapsed;
+            BtnRetryDownload.Visibility = Visibility.Collapsed;
+        }
+
+        private void SavePendingRetry(
+            string downloadUrl,
+            string refererUrl,
+            string targetFolderPath,
+            StorageFolder targetStorageFolder,
+            string targetFileName,
+            bool allowServerFilenameOverride,
+            bool autoExtract,
+            bool deleteArchiveAfterExtract,
+            bool extractIntoSubfolder)
+        {
+            _pendingRetry = new PendingRetryInfo
+            {
+                DownloadUrl = downloadUrl,
+                RefererUrl = refererUrl,
+                TargetFolderPath = targetFolderPath,
+                TargetStorageFolder = targetStorageFolder,
+                TargetFileName = targetFileName,
+                AllowServerFilenameOverride = allowServerFilenameOverride,
+                AutoExtract = autoExtract,
+                DeleteArchiveAfterExtract = deleteArchiveAfterExtract,
+                ExtractIntoSubfolder = extractIntoSubfolder
+            };
+        }
+
+        private void OpenForCloudflareVerification(string preferredUrl, string fallbackUrl)
+        {
+            try
+            {
+                string urlToOpen = IsAllowedWebUri(preferredUrl) ? preferredUrl : fallbackUrl;
+                if (IsAllowedWebUri(urlToOpen) && Browser?.CoreWebView2 != null)
+                {
+                    // Só navega se o navegador ainda não estiver nessa página
+                    if (!string.Equals(Browser.CoreWebView2.Source, urlToOpen, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Browser.CoreWebView2.Navigate(urlToOpen);
+                    }
+                }
+            }
+            catch
+            {
+                // Ignora se WebView2 não estiver disponível
+            }
+        }
+
+        private static bool IsCloudflareChallengeResponse(HttpResponseMessage response)
+        {
+            try
+            {
+                IEnumerable<string> vals;
+                if (response.Headers.TryGetValues("cf-mitigated", out vals) &&
+                    vals.Any(v => v.IndexOf("challenge", StringComparison.OrdinalIgnoreCase) >= 0))
+                {
+                    return true;
+                }
+
+                if (response.Headers.TryGetValues("Server", out vals) &&
+                    vals.Any(v => v.IndexOf("cloudflare", StringComparison.OrdinalIgnoreCase) >= 0) &&
+                    (response.StatusCode == HttpStatusCode.Forbidden || response.StatusCode == HttpStatusCode.ServiceUnavailable))
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+                // Ignora erro ao ler cabeçalhos
+            }
+            return false;
+        }
+
+        private async Task<string> BuildCombinedCookieHeaderAsync(string targetUrl, string refererUrl)
         {
             try
             {
                 if (Browser?.CoreWebView2?.CookieManager == null) return string.Empty;
-                var cookies = await Browser.CoreWebView2.CookieManager.GetCookiesAsync(targetUrl);
-                if (cookies == null || cookies.Count == 0) return string.Empty;
-                return string.Join("; ", cookies.Select(c => c.Name + "=" + c.Value));
+
+                var cookieMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+                // 1. Cookies da página de origem (ex: cf_clearance gerado na página antes do link final)
+                if (IsAllowedWebUri(refererUrl))
+                {
+                    Uri refUri;
+                    Uri targetUri;
+                    if (Uri.TryCreate(refererUrl, UriKind.Absolute, out refUri) &&
+                        Uri.TryCreate(targetUrl, UriKind.Absolute, out targetUri) &&
+                        SharesSameSiteDomain(refUri.Host, targetUri.Host))
+                    {
+                        var refCookies = await Browser.CoreWebView2.CookieManager.GetCookiesAsync(refererUrl);
+                        if (refCookies != null)
+                        {
+                            foreach (var c in refCookies)
+                            {
+                                cookieMap[c.Name] = c.Value;
+                            }
+                        }
+                    }
+                }
+
+                // 2. Cookies específicos do link de download (têm prioridade)
+                var targetCookies = await Browser.CoreWebView2.CookieManager.GetCookiesAsync(targetUrl);
+                if (targetCookies != null)
+                {
+                    foreach (var c in targetCookies)
+                    {
+                        cookieMap[c.Name] = c.Value;
+                    }
+                }
+
+                if (cookieMap.Count == 0) return string.Empty;
+                return string.Join("; ", cookieMap.Select(kv => kv.Key + "=" + kv.Value));
             }
             catch
             {
                 return string.Empty;
             }
+        }
+
+        private static bool SharesSameSiteDomain(string hostA, string hostB)
+        {
+            if (string.IsNullOrWhiteSpace(hostA) || string.IsNullOrWhiteSpace(hostB)) return false;
+            if (string.Equals(hostA, hostB, StringComparison.OrdinalIgnoreCase)) return true;
+
+            string[] partsA = hostA.Split('.');
+            string[] partsB = hostB.Split('.');
+            if (partsA.Length < 2 || partsB.Length < 2) return false;
+
+            string rootA = partsA[partsA.Length - 2] + "." + partsA[partsA.Length - 1];
+            string rootB = partsB[partsB.Length - 2] + "." + partsB[partsB.Length - 1];
+            return string.Equals(rootA, rootB, StringComparison.OrdinalIgnoreCase);
         }
 
         private static async Task CleanupPartialFileAsync(string win32Path, StorageFile storageFile)
@@ -535,7 +947,7 @@ namespace NilpediaXbox
             }
             catch
             {
-                // Ignora se o arquivo não existir mais
+                // Ignora se já removido
             }
 
             try
@@ -551,7 +963,20 @@ namespace NilpediaXbox
             }
         }
 
-        private void ShowDownloadMessage(string statusText, string pathText, bool allowClose)
+        private void ShowActiveProgressBar(string statusText, string pathText, bool indeterminate)
+        {
+            DownloadBar.Visibility = Visibility.Visible;
+            DownloadProgressBar.IsIndeterminate = indeterminate;
+            DownloadProgressBar.Value = 0;
+            DownloadStatusText.Text = statusText;
+            DownloadPathText.Text = pathText;
+            BtnCancelDownload.Visibility = Visibility.Visible;
+            BtnHideDownloadBar.Visibility = Visibility.Collapsed;
+            BtnExtractLast.Visibility = Visibility.Collapsed;
+            BtnRetryDownload.Visibility = Visibility.Collapsed;
+        }
+
+        private void ShowStatusMessage(string statusText, string pathText, bool allowClose, bool showRetry = false)
         {
             DownloadBar.Visibility = Visibility.Visible;
             DownloadProgressBar.IsIndeterminate = false;
@@ -559,6 +984,28 @@ namespace NilpediaXbox
             DownloadPathText.Text = pathText;
             BtnCancelDownload.Visibility = allowClose ? Visibility.Collapsed : Visibility.Visible;
             BtnHideDownloadBar.Visibility = allowClose ? Visibility.Visible : Visibility.Collapsed;
+            BtnRetryDownload.Visibility = showRetry && _pendingRetry != null ? Visibility.Visible : Visibility.Collapsed;
+            if (showRetry)
+            {
+                BtnExtractLast.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        private static bool IsChallengeOrVerificationUrl(string uri)
+        {
+            if (string.IsNullOrWhiteSpace(uri)) return false;
+
+            if (uri.IndexOf("/cdn-cgi/", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                uri.IndexOf("challenges.cloudflare.com", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                uri.IndexOf("cf-turnstile", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                uri.IndexOf("__cf_chl", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                uri.IndexOf("hcaptcha.com", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                uri.IndexOf("recaptcha", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+
+            return false;
         }
 
         private static bool IsDirectDownloadUrl(string uri)
@@ -566,7 +1013,27 @@ namespace NilpediaXbox
             Uri parsed;
             if (!Uri.TryCreate(uri, UriKind.Absolute, out parsed)) return false;
 
-            string ext = Path.GetExtension(parsed.AbsolutePath);
+            if (IsChallengeOrVerificationUrl(uri)) return false;
+
+            string host = parsed.Host ?? string.Empty;
+            foreach (string ignoredHost in NonDownloadHosts)
+            {
+                if (string.Equals(host, ignoredHost, StringComparison.OrdinalIgnoreCase) ||
+                    host.EndsWith("." + ignoredHost, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+
+            string path = parsed.AbsolutePath ?? string.Empty;
+            if (path.IndexOf("/details/", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                path.IndexOf("/blob/", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                path.IndexOf("/tree/", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return false;
+            }
+
+            string ext = Path.GetExtension(path);
             if (!string.IsNullOrEmpty(ext) && DirectDownloadExtensions.Contains(ext))
             {
                 return true;
@@ -575,30 +1042,44 @@ namespace NilpediaXbox
             return false;
         }
 
-        private static bool IsBinaryDownloadMime(string contentType, long? contentLength, string uri)
+        private static bool IsIgnoredWebMime(string contentType)
         {
             if (string.IsNullOrWhiteSpace(contentType)) return false;
 
             string mime = contentType.Split(';')[0].Trim().ToLowerInvariant();
-            foreach (string prefix in BinaryDownloadMimePrefixes)
+            foreach (string prefix in IgnoredWebMimePrefixes)
             {
                 if (mime.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
                 }
             }
-
-            // application/octet-stream só dispara se for arquivo relevante (> 16 KB) ou extensão conhecida
-            if (string.Equals(mime, "application/octet-stream", StringComparison.OrdinalIgnoreCase))
-            {
-                if (IsDirectDownloadUrl(uri)) return true;
-                if (contentLength.HasValue && contentLength.Value > 16384) return true;
-            }
-
             return false;
         }
 
-        private static string TryGetHeader(CoreWebView2HttpResponseHeaders headers, string name)
+        private static bool IsStrictDownloadMime(string contentType)
+        {
+            if (string.IsNullOrWhiteSpace(contentType)) return false;
+
+            string mime = contentType.Split(';')[0].Trim().ToLowerInvariant();
+            foreach (string prefix in StrictDownloadMimePrefixes)
+            {
+                if (mime.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsOctetStreamMime(string contentType)
+        {
+            if (string.IsNullOrWhiteSpace(contentType)) return false;
+            string mime = contentType.Split(';')[0].Trim().ToLowerInvariant();
+            return string.Equals(mime, "application/octet-stream", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string TryGetRequestHeader(CoreWebView2HttpRequestHeaders headers, string name)
         {
             try
             {
@@ -607,10 +1088,20 @@ namespace NilpediaXbox
                     return headers.GetHeader(name);
                 }
             }
-            catch
+            catch { }
+            return string.Empty;
+        }
+
+        private static string TryGetResponseHeader(CoreWebView2HttpResponseHeaders headers, string name)
+        {
+            try
             {
-                // Ignora se cabeçalho indisponível
+                if (headers != null && headers.Contains(name))
+                {
+                    return headers.GetHeader(name);
+                }
             }
+            catch { }
             return string.Empty;
         }
 
@@ -628,10 +1119,7 @@ namespace NilpediaXbox
                     }
                 }
             }
-            catch
-            {
-                // Fallback abaixo
-            }
+            catch { }
             return "download.bin";
         }
 
@@ -654,10 +1142,7 @@ namespace NilpediaXbox
                     return ExtractFileNameFromUrl(response.RequestMessage.RequestUri.AbsoluteUri);
                 }
             }
-            catch
-            {
-                // Ignora erro de parsing
-            }
+            catch { }
             return string.Empty;
         }
 
@@ -676,10 +1161,7 @@ namespace NilpediaXbox
                     }
                 }
             }
-            catch
-            {
-                // Fallback manual simples
-            }
+            catch { }
             return string.Empty;
         }
 
@@ -768,7 +1250,7 @@ namespace NilpediaXbox
 
         private async void BtnDirectDownload_Click(object sender, RoutedEventArgs e)
         {
-            if (_isDialogOpen || _isDownloading)
+            if (_isDialogOpen || _isBusy)
             {
                 return;
             }
@@ -792,7 +1274,7 @@ namespace NilpediaXbox
                     {
                         new TextBlock
                         {
-                            Text = "Cole ou confirme o link direto do arquivo (.zip, .7z, .chd, .iso, .rvz, etc.):",
+                            Text = "Cole ou confirme o link direto do arquivo (.zip, .7z, .rar, .chd, .iso, .rvz, etc.):",
                             TextWrapping = TextWrapping.Wrap
                         },
                         urlBox
@@ -819,32 +1301,199 @@ namespace NilpediaXbox
                 string manualUrl = (urlBox.Text ?? string.Empty).Trim();
                 if (!IsAllowedWebUri(manualUrl))
                 {
-                    ShowDownloadMessage("⚠ Link inválido. Informe um endereço começando com http:// ou https://", string.Empty, true);
+                    ShowStatusMessage("⚠ Link inválido. Informe um endereço começando com http:// ou https://", string.Empty, true);
                     return;
                 }
 
-                // Zera deduplicação para permitir re-download manual do mesmo link
                 _lastTriggeredDownloadUrl = string.Empty;
                 string referer = Browser?.CoreWebView2?.Source ?? _lastKnownPageUrl;
                 await StartCustomDownloadFlowAsync(manualUrl, ExtractFileNameFromUrl(manualUrl), null, referer);
             }
         }
 
+        // Botão superior "📦 Extrair USB": escolhe qualquer .zip / .rar / .7z já salvo no pendrive/SSD e extrai no console
+        private async void BtnExtractUsb_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isDialogOpen) return;
+            if (_isBusy)
+            {
+                ShowStatusMessage("⚠ Aguarde o download ou extração atual terminar antes de iniciar outra extração.", string.Empty, true);
+                return;
+            }
+
+            _isDialogOpen = true;
+            FolderBrowserDialog picker = null;
+            ContentDialogResult result = ContentDialogResult.None;
+
+            try
+            {
+                picker = new FolderBrowserDialog();
+                result = await picker.ShowAsync();
+            }
+            catch (Exception ex)
+            {
+                ShowStatusMessage($"⚠ Não foi possível abrir o seletor de arquivos: {ex.Message}", string.Empty, true);
+                return;
+            }
+            finally
+            {
+                _isDialogOpen = false;
+            }
+
+            if (result != ContentDialogResult.Primary || string.IsNullOrWhiteSpace(picker.SelectedArchiveFilePath))
+            {
+                return;
+            }
+
+            await StartStandaloneExtractionAsync(
+                picker.SelectedArchiveFilePath,
+                picker.SelectedFolderPath,
+                picker.SelectedStorageFolder,
+                picker.ExtractIntoSubfolder,
+                picker.DeleteArchiveAfterExtract);
+        }
+
+        // Botão rápido "📦 Extrair Agora" na barra inferior após baixar um .zip/.rar/.7z
+        private async void BtnExtractLast_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isDialogOpen || _isBusy) return;
+            if (string.IsNullOrWhiteSpace(_lastDownloadedArchivePath) || !File.Exists(_lastDownloadedArchivePath))
+            {
+                ShowStatusMessage("⚠ O arquivo baixado não foi encontrado para extração.", string.Empty, true);
+                BtnExtractLast.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            var chkDelete = new CheckBox
+            {
+                Content = "🗑 Apagar o arquivo compactado após extrair com sucesso",
+                IsChecked = false
+            };
+            var chkSubfolder = new CheckBox
+            {
+                Content = "📁 Extrair dentro de uma subpasta com o nome do jogo",
+                IsChecked = false
+            };
+
+            var confirmDlg = new ContentDialog
+            {
+                Title = "Extrair Arquivo Baixado",
+                Content = new StackPanel
+                {
+                    Spacing = 8,
+                    Children =
+                    {
+                        new TextBlock
+                        {
+                            Text = $"Arquivo: {Path.GetFileName(_lastDownloadedArchivePath)}\nPasta de destino: {_lastDownloadedFolderPath}",
+                            TextWrapping = TextWrapping.Wrap
+                        },
+                        chkDelete,
+                        chkSubfolder
+                    }
+                },
+                PrimaryButtonText = "Extrair Agora",
+                CloseButtonText = "Cancelar",
+                DefaultButton = ContentDialogButton.Primary
+            };
+
+            _isDialogOpen = true;
+            ContentDialogResult res;
+            try
+            {
+                res = await confirmDlg.ShowAsync();
+            }
+            finally
+            {
+                _isDialogOpen = false;
+            }
+
+            if (res == ContentDialogResult.Primary)
+            {
+                await StartStandaloneExtractionAsync(
+                    _lastDownloadedArchivePath,
+                    _lastDownloadedFolderPath,
+                    _lastDownloadedStorageFolder,
+                    chkSubfolder.IsChecked == true,
+                    chkDelete.IsChecked == true);
+            }
+        }
+
+        private async Task StartStandaloneExtractionAsync(
+            string archiveFilePath,
+            string destinationFolderPath,
+            StorageFolder destinationStorageFolder,
+            bool createSubfolder,
+            bool deleteArchiveAfterSuccess)
+        {
+            _isBusy = true;
+            _activeOperationCts = new CancellationTokenSource();
+            CancellationToken ct = _activeOperationCts.Token;
+
+            try
+            {
+                await RunExtractionWithProgressAsync(
+                    archiveFilePath,
+                    destinationFolderPath,
+                    destinationStorageFolder,
+                    createSubfolder,
+                    deleteArchiveAfterSuccess,
+                    ct);
+            }
+            catch (OperationCanceledException)
+            {
+                ShowStatusMessage($"✖ Extração cancelada: {Path.GetFileName(archiveFilePath)}", string.Empty, true);
+            }
+            catch (Exception ex)
+            {
+                ShowStatusMessage($"⚠ Erro ao extrair: {ex.Message}", $"Arquivo: {archiveFilePath}", true);
+            }
+            finally
+            {
+                _isBusy = false;
+                if (_activeOperationCts != null)
+                {
+                    _activeOperationCts.Dispose();
+                    _activeOperationCts = null;
+                }
+            }
+        }
+
+        // Botão "🔄 Tentar Novamente" após passar pela tela do Cloudflare no navegador
+        private async void BtnRetryDownload_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isBusy || _pendingRetry == null) return;
+
+            PendingRetryInfo retry = _pendingRetry;
+            string currentReferer = Browser?.CoreWebView2?.Source;
+            string effectiveReferer = IsAllowedWebUri(currentReferer) ? currentReferer : retry.RefererUrl;
+
+            await DownloadAndOptionallyExtractAsync(
+                retry.DownloadUrl,
+                effectiveReferer,
+                retry.TargetFolderPath,
+                retry.TargetStorageFolder,
+                retry.TargetFileName,
+                retry.AllowServerFilenameOverride,
+                retry.AutoExtract,
+                retry.DeleteArchiveAfterExtract,
+                retry.ExtractIntoSubfolder);
+        }
+
         private void BtnCancelDownload_Click(object sender, RoutedEventArgs e)
         {
             try
             {
-                _activeDownloadCts?.Cancel();
+                _activeOperationCts?.Cancel();
             }
-            catch
-            {
-                // Ignora se já cancelado
-            }
+            catch { }
         }
 
         private void BtnHideDownloadBar_Click(object sender, RoutedEventArgs e)
         {
             DownloadBar.Visibility = Visibility.Collapsed;
+            BtnExtractLast.Visibility = Visibility.Collapsed;
+            BtnRetryDownload.Visibility = Visibility.Collapsed;
         }
     }
 }

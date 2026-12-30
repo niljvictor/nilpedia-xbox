@@ -1,0 +1,535 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using SharpCompress.Archives;
+using SharpCompress.Common;
+using SharpCompress.Readers;
+using Windows.Storage;
+
+namespace NilpediaXbox
+{
+    public sealed class ExtractionProgress
+    {
+        public string CurrentEntryName { get; set; }
+        public int ExtractedFiles { get; set; }
+        public int TotalFiles { get; set; }
+        public long ExtractedBytes { get; set; }
+        public long TotalBytes { get; set; }
+        public double Percent { get; set; }
+    }
+
+    public sealed class ExtractionResult
+    {
+        public int FilesExtracted { get; set; }
+        public long BytesExtracted { get; set; }
+        public string DestinationDirectory { get; set; }
+        public bool SourceArchiveDeleted { get; set; }
+        public string FirstExtractedFileName { get; set; }
+    }
+
+    public static class ArchiveExtractor
+    {
+        private static readonly HashSet<string> SupportedArchiveExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".zip", ".rar", ".7z"
+        };
+
+        public static bool IsSupportedArchive(string fileNameOrPath)
+        {
+            if (string.IsNullOrWhiteSpace(fileNameOrPath)) return false;
+            string ext = Path.GetExtension(fileNameOrPath);
+            return !string.IsNullOrEmpty(ext) && SupportedArchiveExtensions.Contains(ext);
+        }
+
+        public static async Task<ExtractionResult> ExtractArchiveAsync(
+            string archiveFilePath,
+            string destinationFolderPath,
+            StorageFolder destinationStorageFolder,
+            bool createGameSubfolder,
+            bool deleteArchiveAfterSuccess,
+            IProgress<ExtractionProgress> progress,
+            CancellationToken ct)
+        {
+            if (string.IsNullOrWhiteSpace(archiveFilePath) || !File.Exists(archiveFilePath))
+            {
+                throw new FileNotFoundException("O arquivo compactado não foi encontrado no disco.", archiveFilePath);
+            }
+
+            if (string.IsNullOrWhiteSpace(destinationFolderPath))
+            {
+                throw new ArgumentException("A pasta de destino é inválida.", nameof(destinationFolderPath));
+            }
+
+            string finalDestFolder = destinationFolderPath;
+            StorageFolder finalStorageFolder = destinationStorageFolder;
+
+            if (createGameSubfolder)
+            {
+                string rawFolderName = Path.GetFileNameWithoutExtension(archiveFilePath);
+                string safeSubName = SanitizeSegment(rawFolderName);
+                if (string.IsNullOrWhiteSpace(safeSubName))
+                {
+                    safeSubName = "Extraido";
+                }
+
+                finalDestFolder = Path.Combine(destinationFolderPath, safeSubName);
+                try
+                {
+                    Directory.CreateDirectory(finalDestFolder);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    if (finalStorageFolder != null)
+                    {
+                        finalStorageFolder = await finalStorageFolder.CreateFolderAsync(safeSubName, CreationCollisionOption.OpenIfExists);
+                        finalDestFolder = finalStorageFolder.Path;
+                    }
+                    else
+                    {
+                        throw;
+                    }
+                }
+            }
+
+            string ext = Path.GetExtension(archiveFilePath).ToLowerInvariant();
+            ExtractionResult result;
+
+            if (ext == ".zip")
+            {
+                try
+                {
+                    result = await Task.Run(() => ExtractZipNative(archiveFilePath, finalDestFolder, progress, ct), ct);
+                }
+                catch (InvalidDataException)
+                {
+                    // Fallback para SharpCompress se o ZIP usar Deflate64, LZMA ou cabeçalho não padrão
+                    result = await Task.Run(() => ExtractWithSharpCompress(archiveFilePath, finalDestFolder, progress, ct), ct);
+                }
+                catch (NotSupportedException)
+                {
+                    result = await Task.Run(() => ExtractWithSharpCompress(archiveFilePath, finalDestFolder, progress, ct), ct);
+                }
+            }
+            else
+            {
+                result = await Task.Run(() => ExtractWithSharpCompress(archiveFilePath, finalDestFolder, progress, ct), ct);
+            }
+
+            result.DestinationDirectory = finalDestFolder;
+
+            // Só apaga o arquivo compactado depois que 100% da extração concluiu sem erros
+            if (deleteArchiveAfterSuccess && result.FilesExtracted > 0)
+            {
+                try
+                {
+                    if (File.Exists(archiveFilePath))
+                    {
+                        File.Delete(archiveFilePath);
+                        result.SourceArchiveDeleted = true;
+                    }
+                }
+                catch
+                {
+                    // Tenta fallback via StorageFile caso necessário
+                    try
+                    {
+                        StorageFile sf = await StorageFile.GetFileFromPathAsync(archiveFilePath);
+                        await sf.DeleteAsync(StorageDeleteOption.PermanentDelete);
+                        result.SourceArchiveDeleted = true;
+                    }
+                    catch
+                    {
+                        result.SourceArchiveDeleted = false;
+                    }
+                }
+            }
+
+            return result;
+        }
+
+        private static ExtractionResult ExtractZipNative(
+            string archiveFilePath,
+            string destinationRoot,
+            IProgress<ExtractionProgress> progress,
+            CancellationToken ct)
+        {
+            string fullDestRoot = NormalizeRootForPrefixCheck(destinationRoot);
+            Directory.CreateDirectory(destinationRoot);
+
+            using (var fs = new FileStream(archiveFilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536))
+            using (var zip = new ZipArchive(fs, ZipArchiveMode.Read, false))
+            {
+                var fileEntries = zip.Entries
+                    .Where(e => !string.IsNullOrEmpty(e.Name) && !e.FullName.EndsWith("/") && !e.FullName.EndsWith("\\"))
+                    .ToList();
+
+                if (fileEntries.Count == 0)
+                {
+                    throw new InvalidOperationException("O arquivo .zip está vazio ou não contém arquivos extraíveis.");
+                }
+
+                long totalUncompressed = 0;
+                foreach (var entry in fileEntries)
+                {
+                    if (entry.Length > 0)
+                    {
+                        totalUncompressed += entry.Length;
+                    }
+                }
+
+                VerifyDiskSpace(destinationRoot, totalUncompressed);
+
+                byte[] buffer = new byte[65536];
+                long extractedBytes = 0;
+                int extractedCount = 0;
+                string firstFileName = null;
+                var timer = Stopwatch.StartNew();
+
+                foreach (var entry in fileEntries)
+                {
+                    ct.ThrowIfCancellationRequested();
+
+                    string safeTargetPath = ResolveSafeOutputPath(destinationRoot, fullDestRoot, entry.FullName);
+                    string targetDir = Path.GetDirectoryName(safeTargetPath);
+                    if (!string.IsNullOrEmpty(targetDir))
+                    {
+                        Directory.CreateDirectory(targetDir);
+                    }
+
+                    string entryDisplayName = Path.GetFileName(safeTargetPath);
+                    if (firstFileName == null)
+                    {
+                        firstFileName = entryDisplayName;
+                    }
+
+                    try
+                    {
+                        using (Stream entryStream = entry.Open())
+                        using (var outStream = new FileStream(safeTargetPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+                        {
+                            int read;
+                            while ((read = entryStream.Read(buffer, 0, buffer.Length)) > 0)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                outStream.Write(buffer, 0, read);
+                                extractedBytes += read;
+
+                                if (timer.ElapsedMilliseconds >= 250)
+                                {
+                                    timer.Restart();
+                                    ReportProgress(progress, entryDisplayName, extractedCount + 1, fileEntries.Count, extractedBytes, totalUncompressed);
+                                }
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        TryDeleteFile(safeTargetPath);
+                        throw;
+                    }
+
+                    extractedCount++;
+                    ReportProgress(progress, entryDisplayName, extractedCount, fileEntries.Count, extractedBytes, totalUncompressed);
+                }
+
+                return new ExtractionResult
+                {
+                    FilesExtracted = extractedCount,
+                    BytesExtracted = extractedBytes,
+                    DestinationDirectory = destinationRoot,
+                    FirstExtractedFileName = firstFileName
+                };
+            }
+        }
+
+        private static ExtractionResult ExtractWithSharpCompress(
+            string archiveFilePath,
+            string destinationRoot,
+            IProgress<ExtractionProgress> progress,
+            CancellationToken ct)
+        {
+            string fullDestRoot = NormalizeRootForPrefixCheck(destinationRoot);
+            Directory.CreateDirectory(destinationRoot);
+
+            var options = new ReaderOptions
+            {
+                LookForHeader = true,
+                LeaveStreamOpen = false
+            };
+
+            try
+            {
+                using (var fs = new FileStream(archiveFilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536))
+                using (IArchive archive = ArchiveFactory.Open(fs, options))
+                {
+                    int totalFiles = 0;
+                    long totalBytes = 0;
+
+                    foreach (var entry in archive.Entries)
+                    {
+                        if (entry.IsDirectory) continue;
+                        if (entry.IsEncrypted)
+                        {
+                            throw new InvalidOperationException("Este arquivo compactado é protegido por senha e não pode ser extraído automaticamente.");
+                        }
+                        totalFiles++;
+                        if (entry.Size > 0)
+                        {
+                            totalBytes += entry.Size;
+                        }
+                    }
+
+                    if (totalFiles == 0)
+                    {
+                        throw new InvalidOperationException("O arquivo compactado está vazio ou em formato não suportado.");
+                    }
+
+                    VerifyDiskSpace(destinationRoot, totalBytes);
+
+                    byte[] buffer = new byte[65536];
+                    long extractedBytes = 0;
+                    int extractedCount = 0;
+                    string firstFileName = null;
+                    var timer = Stopwatch.StartNew();
+
+                    // ExtractAllEntries() é obrigatório para arquivos .7z e .rar sólidos com baixo consumo de RAM no Xbox
+                    using (IReader reader = archive.ExtractAllEntries())
+                    {
+                        while (reader.MoveToNextEntry())
+                        {
+                            ct.ThrowIfCancellationRequested();
+
+                            IEntry entry = reader.Entry;
+                            if (entry == null || entry.IsDirectory)
+                            {
+                                continue;
+                            }
+
+                            if (entry.IsEncrypted)
+                            {
+                                throw new InvalidOperationException("Este arquivo compactado é protegido por senha.");
+                            }
+
+                            string entryKey = entry.Key;
+                            if (string.IsNullOrWhiteSpace(entryKey))
+                            {
+                                continue;
+                            }
+
+                            string safeTargetPath = ResolveSafeOutputPath(destinationRoot, fullDestRoot, entryKey);
+                            string targetDir = Path.GetDirectoryName(safeTargetPath);
+                            if (!string.IsNullOrEmpty(targetDir))
+                            {
+                                Directory.CreateDirectory(targetDir);
+                            }
+
+                            string entryDisplayName = Path.GetFileName(safeTargetPath);
+                            if (firstFileName == null)
+                            {
+                                firstFileName = entryDisplayName;
+                            }
+
+                            try
+                            {
+                                using (Stream entryStream = reader.OpenEntryStream())
+                                using (var outStream = new FileStream(safeTargetPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+                                {
+                                    int read;
+                                    while ((read = entryStream.Read(buffer, 0, buffer.Length)) > 0)
+                                    {
+                                        ct.ThrowIfCancellationRequested();
+                                        outStream.Write(buffer, 0, read);
+                                        extractedBytes += read;
+
+                                        if (timer.ElapsedMilliseconds >= 250)
+                                        {
+                                            timer.Restart();
+                                            ReportProgress(progress, entryDisplayName, extractedCount + 1, totalFiles, extractedBytes, totalBytes);
+                                        }
+                                    }
+                                }
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                TryDeleteFile(safeTargetPath);
+                                throw;
+                            }
+
+                            extractedCount++;
+                            ReportProgress(progress, entryDisplayName, extractedCount, totalFiles, extractedBytes, totalBytes);
+                        }
+                    }
+
+                    return new ExtractionResult
+                    {
+                        FilesExtracted = extractedCount,
+                        BytesExtracted = extractedBytes,
+                        DestinationDirectory = destinationRoot,
+                        FirstExtractedFileName = firstFileName
+                    };
+                }
+            }
+            catch (CryptographicException)
+            {
+                throw new InvalidOperationException("O arquivo está protegido por senha ou criptografado.");
+            }
+            catch (MultiVolumeExtractionException)
+            {
+                throw new InvalidOperationException("Este arquivo RAR é dividido em várias partes (.part1/.part2). Baixe um arquivo único ou extraia no PC.");
+            }
+        }
+
+        private static void VerifyDiskSpace(string destinationRoot, long requiredBytes)
+        {
+            if (requiredBytes <= 0) return;
+
+            try
+            {
+                string root = Path.GetPathRoot(destinationRoot);
+                if (string.IsNullOrEmpty(root)) return;
+
+                var di = new DriveInfo(root);
+                if (di.IsReady && di.AvailableFreeSpace > 0)
+                {
+                    // Exige uma pequena margem de segurança de 32 MB além do tamanho descomprimido
+                    long neededWithMargin = requiredBytes + (32L * 1024L * 1024L);
+                    if (di.AvailableFreeSpace < neededWithMargin)
+                    {
+                        throw new IOException(
+                            $"Espaço livre insuficiente em {root}. Necessário: {FormatBytes(requiredBytes)} • Disponível: {FormatBytes(di.AvailableFreeSpace)}.");
+                    }
+                }
+            }
+            catch (IOException)
+            {
+                throw;
+            }
+            catch
+            {
+                // Ignora se DriveInfo não retornar espaço livre na unidade removível
+            }
+        }
+
+        private static string NormalizeRootForPrefixCheck(string destinationRoot)
+        {
+            string full = Path.GetFullPath(destinationRoot);
+            if (!full.EndsWith(Path.DirectorySeparatorChar.ToString()))
+            {
+                full += Path.DirectorySeparatorChar;
+            }
+            return full;
+        }
+
+        // Proteção rígida contra Zip Slip / Path Traversal (impede gravação fora da pasta escolhida no USB/SSD)
+        private static string ResolveSafeOutputPath(string destinationRoot, string normalizedFullDestRoot, string rawEntryKey)
+        {
+            string normalizedKey = (rawEntryKey ?? string.Empty).Replace('\\', '/').Trim();
+            string[] rawSegments = normalizedKey.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+
+            var cleanSegments = new List<string>();
+            foreach (string seg in rawSegments)
+            {
+                if (seg == "." || seg == ".." || seg.Contains(".."))
+                {
+                    throw new InvalidOperationException($"Caminho inseguro detectado dentro do arquivo compactado: '{rawEntryKey}'.");
+                }
+
+                string clean = SanitizeSegment(seg);
+                if (!string.IsNullOrWhiteSpace(clean))
+                {
+                    cleanSegments.Add(clean);
+                }
+            }
+
+            if (cleanSegments.Count == 0)
+            {
+                throw new InvalidOperationException($"Entrada inválida no arquivo compactado: '{rawEntryKey}'.");
+            }
+
+            string relativePath = Path.Combine(cleanSegments.ToArray());
+            string combined = Path.GetFullPath(Path.Combine(destinationRoot, relativePath));
+
+            if (!combined.StartsWith(normalizedFullDestRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"Tentativa bloqueada de extração fora da pasta de destino: '{rawEntryKey}'.");
+            }
+
+            return combined;
+        }
+
+        private static string SanitizeSegment(string segment)
+        {
+            string clean = (segment ?? string.Empty).Trim();
+            foreach (char c in Path.GetInvalidFileNameChars())
+            {
+                clean = clean.Replace(c, '_');
+            }
+            clean = clean.Replace(":", "_").Trim().TrimEnd('.');
+            return clean;
+        }
+
+        private static void ReportProgress(
+            IProgress<ExtractionProgress> progress,
+            string currentEntry,
+            int extractedFiles,
+            int totalFiles,
+            long extractedBytes,
+            long totalBytes)
+        {
+            if (progress == null) return;
+
+            double pct = 0;
+            if (totalBytes > 0)
+            {
+                pct = Math.Min(100.0, (extractedBytes * 100.0) / totalBytes);
+            }
+            else if (totalFiles > 0)
+            {
+                pct = Math.Min(100.0, (extractedFiles * 100.0) / totalFiles);
+            }
+
+            progress.Report(new ExtractionProgress
+            {
+                CurrentEntryName = currentEntry,
+                ExtractedFiles = extractedFiles,
+                TotalFiles = totalFiles,
+                ExtractedBytes = extractedBytes,
+                TotalBytes = totalBytes,
+                Percent = pct
+            });
+        }
+
+        private static void TryDeleteFile(string path)
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+            }
+            catch
+            {
+                // Ignora erro ao remover arquivo parcial
+            }
+        }
+
+        private static string FormatBytes(long bytes)
+        {
+            string[] units = { "B", "KB", "MB", "GB", "TB" };
+            double size = bytes;
+            int idx = 0;
+            while (size >= 1024 && idx < units.Length - 1)
+            {
+                size /= 1024;
+                idx++;
+            }
+            return $"{size:0.##} {units[idx]}";
+        }
+    }
+}
