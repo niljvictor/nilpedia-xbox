@@ -215,13 +215,9 @@ namespace NilpediaXbox
                         : "O Xbox não permitiu iniciar o motor Edge WebView2 (CoreWebView2 retornou nulo).";
 
                     throw new InvalidOperationException(
-                        $"{realCause}
-
-" +
-                        "Verifique no Dev Home do Xbox:
-" +
-                        "1. Pressione o botão View no ícone do Nilpédia - View details - App type deve estar em 'App' (NUNCA em 'Game').
-" +
+                        $"{realCause}\n\n" +
+                        "Verifique no Dev Home do Xbox:\n" +
+                        "1. Pressione o botão View no ícone do Nilpédia - View details - App type deve estar em 'App' (NUNCA em 'Game').\n" +
                         "2. Após trocar para 'App', reinicie o console (Restart console) antes de abrir o aplicativo.");
                 }
 
@@ -264,9 +260,7 @@ namespace NilpediaXbox
                     var dlg = new ContentDialog
                     {
                         Title = "Erro ao iniciar o WebView2",
-                        Content = $"Não foi possível inicializar o navegador interno:
-
-{ex.Message}",
+                        Content = $"Não foi possível inicializar o navegador interno:\n\n{ex.Message}",
                         PrimaryButtonText = "Tentar Novamente",
                         CloseButtonText = "Fechar",
                         DefaultButton = ContentDialogButton.Primary
