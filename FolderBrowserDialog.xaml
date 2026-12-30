@@ -11,8 +11,12 @@
     Background="#101512"
     Foreground="#F3F7F4">
 
+    <ContentDialog.Resources>
+        <x:Double x:Key="ContentDialogMaxWidth">680</x:Double>
+    </ContentDialog.Resources>
+
     <ScrollViewer MaxHeight="380" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-        <Grid Width="560" Padding="0,0,8,0">
+        <Grid HorizontalAlignment="Stretch" MinWidth="460" MaxWidth="560" Padding="0,0,8,0">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />

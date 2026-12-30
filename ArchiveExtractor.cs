@@ -39,6 +39,19 @@ namespace NilpediaXbox
             ".zip", ".rar", ".7z"
         };
 
+        static ArchiveExtractor()
+        {
+            try
+            {
+                // Garante suporte a nomes acentuados (CP437 / CP1252) em .zip e .rar antigos no UWP
+                System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
+            }
+            catch
+            {
+                // Ignora se já registrado ou indisponível no ambiente
+            }
+        }
+
         public static bool IsSupportedArchive(string fileNameOrPath)
         {
             if (string.IsNullOrWhiteSpace(fileNameOrPath)) return false;
@@ -132,45 +145,45 @@ namespace NilpediaXbox
                 }
             }
 
-            // Abre o arquivo de leitura uma única vez por chamada (com fallback WinRT se FileStream for bloqueado)
-            Stream archiveStream = await OpenArchiveReadStreamAsync(archiveFilePath, sourceStorageFile);
             string ext = Path.GetExtension(archiveFilePath).ToLowerInvariant();
-            ExtractionResult result;
-
-            try
+            ExtractionResult result = await Task.Run(async () =>
             {
-                result = await Task.Run(async () =>
+                Stream activeStream = null;
+                try
                 {
+                    activeStream = await OpenArchiveReadStreamAsync(archiveFilePath, sourceStorageFile);
                     if (ext == ".zip")
                     {
                         try
                         {
-                            return await ExtractZipNativeAsync(archiveStream, archiveFilePath, finalDestFolder, finalStorageFolder, progress, ct);
+                            return await ExtractZipNativeAsync(activeStream, archiveFilePath, finalDestFolder, finalStorageFolder, progress, ct);
                         }
                         catch (InvalidDataException)
                         {
                             // Reabre stream limpo para fallback SharpCompress (ZIP Deflate64 / LZMA / não padrão)
-                            archiveStream.Dispose();
-                            archiveStream = await OpenArchiveReadStreamAsync(archiveFilePath, sourceStorageFile);
-                            return await ExtractWithSharpCompressAsync(archiveStream, archiveFilePath, finalDestFolder, finalStorageFolder, progress, ct);
+                            activeStream.Dispose();
+                            activeStream = null;
+                            activeStream = await OpenArchiveReadStreamAsync(archiveFilePath, sourceStorageFile);
+                            return await ExtractWithSharpCompressAsync(activeStream, archiveFilePath, finalDestFolder, finalStorageFolder, progress, ct);
                         }
                         catch (NotSupportedException)
                         {
-                            archiveStream.Dispose();
-                            archiveStream = await OpenArchiveReadStreamAsync(archiveFilePath, sourceStorageFile);
-                            return await ExtractWithSharpCompressAsync(archiveStream, archiveFilePath, finalDestFolder, finalStorageFolder, progress, ct);
+                            activeStream.Dispose();
+                            activeStream = null;
+                            activeStream = await OpenArchiveReadStreamAsync(archiveFilePath, sourceStorageFile);
+                            return await ExtractWithSharpCompressAsync(activeStream, archiveFilePath, finalDestFolder, finalStorageFolder, progress, ct);
                         }
                     }
                     else
                     {
-                        return await ExtractWithSharpCompressAsync(archiveStream, archiveFilePath, finalDestFolder, finalStorageFolder, progress, ct);
+                        return await ExtractWithSharpCompressAsync(activeStream, archiveFilePath, finalDestFolder, finalStorageFolder, progress, ct);
                     }
-                }, ct);
-            }
-            finally
-            {
-                archiveStream.Dispose();
-            }
+                }
+                finally
+                {
+                    activeStream?.Dispose();
+                }
+            }, ct);
 
             result.DestinationDirectory = finalDestFolder;
 
@@ -338,7 +351,7 @@ namespace NilpediaXbox
                     }
                     catch (OperationCanceledException)
                     {
-                        TryDeleteFile(safeTargetPath);
+                        await TryDeleteFileAsync(safeTargetPath);
                         throw;
                     }
 
@@ -413,6 +426,12 @@ namespace NilpediaXbox
                     string firstFileName = null;
                     var timer = Stopwatch.StartNew();
 
+                    // Garante posição inicial caso a varredura de metadados tenha avançado o stream
+                    if (archiveStream.CanSeek)
+                    {
+                        archiveStream.Position = 0;
+                    }
+
                     // ExtractAllEntries() é obrigatório para arquivos .7z e .rar sólidos com baixo consumo de RAM no Xbox
                     using (IReader reader = archive.ExtractAllEntries())
                     {
@@ -476,7 +495,7 @@ namespace NilpediaXbox
                             }
                             catch (OperationCanceledException)
                             {
-                                TryDeleteFile(safeTargetPath);
+                                await TryDeleteFileAsync(safeTargetPath);
                                 throw;
                             }
 
@@ -659,13 +678,28 @@ namespace NilpediaXbox
             });
         }
 
-        private static void TryDeleteFile(string path)
+        private static async Task TryDeleteFileAsync(string path)
         {
+            if (string.IsNullOrWhiteSpace(path)) return;
             try
             {
-                if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                if (File.Exists(path))
                 {
                     File.Delete(path);
+                    return;
+                }
+            }
+            catch
+            {
+                // Fallback WinRT abaixo (Xbox USB)
+            }
+
+            try
+            {
+                StorageFile sf = await StorageFile.GetFileFromPathAsync(path);
+                if (sf != null)
+                {
+                    await sf.DeleteAsync(StorageDeleteOption.PermanentDelete);
                 }
             }
             catch

@@ -539,9 +539,10 @@ namespace NilpediaXbox
 
                 if (DialogMode == FolderDialogMode.SelectArchiveToExtract)
                 {
-                    if (string.IsNullOrWhiteSpace(SelectedArchiveFilePath) || !File.Exists(SelectedArchiveFilePath))
+                    bool archiveExists = await CheckFileExistsAsync(SelectedArchiveFilePath);
+                    if (!archiveExists)
                     {
-                        ShowError("Clique primeiro em um arquivo 📦 .zip, .rar ou .7z na lista acima.");
+                        ShowError("Clique primeiro em um arquivo 📦 .zip, .rar ou .7z válido na lista acima.");
                         args.Cancel = true;
                         return;
                     }
@@ -599,6 +600,29 @@ namespace NilpediaXbox
             finally
             {
                 deferral.Complete();
+            }
+        }
+
+        private static async Task<bool> CheckFileExistsAsync(string filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath)) return false;
+            try
+            {
+                if (File.Exists(filePath)) return true;
+            }
+            catch
+            {
+                // Tenta fallback WinRT abaixo (Xbox USB)
+            }
+
+            try
+            {
+                StorageFile sf = await StorageFile.GetFileFromPathAsync(filePath);
+                return sf != null;
+            }
+            catch
+            {
+                return false;
             }
         }
 

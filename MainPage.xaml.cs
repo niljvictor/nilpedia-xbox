@@ -98,6 +98,7 @@ namespace NilpediaXbox
         private bool _isBusy;
         private bool _isWebViewInitialized;
         private bool _isWebViewInitializing;
+        private bool _showingStartupWarning;
         private Exception _webViewInitException;
 
         // Estado de navegação e User-Agent real do WebView2 (mantém compatibilidade 100% com Cloudflare/Sec-CH-UA)
@@ -199,9 +200,9 @@ namespace NilpediaXbox
                 Browser.CoreWebView2Initialized -= Browser_CoreWebView2Initialized;
                 Browser.CoreWebView2Initialized += Browser_CoreWebView2Initialized;
 
-                // Chama EnsureCoreWebView2Async UMA única vez com timeout de 12s (chamar em loop trava o WinUI 2.8)
+                // Chama EnsureCoreWebView2Async UMA única vez com timeout de 15s (chamar em loop trava o WinUI 2.8)
                 Task initTask = Browser.EnsureCoreWebView2Async().AsTask();
-                Task completed = await Task.WhenAny(initTask, Task.Delay(12000));
+                Task completed = await Task.WhenAny(initTask, Task.Delay(15000));
 
                 if (completed != initTask)
                 {
@@ -219,16 +220,17 @@ namespace NilpediaXbox
                         // Reportado abaixo
                     }
 
-                    await Task.Delay(2500);
+                    await Task.Delay(4000);
                     if (Browser.CoreWebView2 == null)
                     {
                         SetLoading(false);
                         string extraErr = _webViewInitException != null
                             ? $" ({_webViewInitException.Message} | 0x{_webViewInitException.HResult:X8})"
                             : string.Empty;
+                        _showingStartupWarning = true;
                         ShowStatusMessage(
-                            $"⚠ O motor WebView2 demorou demais para responder no Xbox{extraErr}. Confirme no Dev Home que App type = App e reinicie o console.",
-                            "Dica: clique em 🏠 Nilpédia ou faça reinstalação limpa se continuar.",
+                            $"⚠ O motor WebView2 demorou para responder no Xbox{extraErr}. Confirme no Dev Home que App type = App e reinicie o console.",
+                            "Dica: aguarde alguns segundos ou clique em 🏠 Nilpédia se não abrir sozinho.",
                             true);
                         return;
                     }
@@ -310,8 +312,13 @@ namespace NilpediaXbox
             var ignored = Dispatcher.RunAsync(CoreDispatcherPriority.Normal, () =>
             {
                 SetLoading(false);
+                if (args != null && args.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
+                {
+                    _isWebViewInitialized = false;
+                }
+                string kindText = args != null ? args.ProcessFailedKind.ToString() : "Desconhecido";
                 ShowStatusMessage(
-                    $"⚠ O processo do navegador encerrou inesperadamente ({args.ProcessFailedKind}). Clique em 🏠 Nilpédia ou 🔄 para recarregar.",
+                    $"⚠ O processo do navegador encerrou inesperadamente ({kindText}). Clique em 🏠 Nilpédia ou 🔄 para recarregar.",
                     string.Empty,
                     true);
             });
@@ -331,10 +338,17 @@ namespace NilpediaXbox
 
         private void MainPage_BackRequested(object sender, BackRequestedEventArgs e)
         {
-            if (!_isDialogOpen && Browser?.CoreWebView2 != null && Browser.CoreWebView2.CanGoBack)
+            try
             {
-                Browser.CoreWebView2.GoBack();
-                e.Handled = true;
+                if (!_isDialogOpen && Browser?.CoreWebView2 != null && Browser.CoreWebView2.CanGoBack)
+                {
+                    Browser.CoreWebView2.GoBack();
+                    e.Handled = true;
+                }
+            }
+            catch
+            {
+                _isWebViewInitialized = false;
             }
         }
 
@@ -414,6 +428,12 @@ namespace NilpediaXbox
                 return;
             }
 
+            if (_showingStartupWarning && !_isBusy)
+            {
+                _showingStartupWarning = false;
+                DownloadBar.Visibility = Visibility.Collapsed;
+            }
+
             // Captura uma vez o User-Agent real emitido pelo Chromium do Xbox para usar o mesmo no HttpClient (compatibilidade cf_clearance)
             if (string.IsNullOrWhiteSpace(_runtimeUserAgent) && sender != null)
             {
@@ -491,7 +511,7 @@ namespace NilpediaXbox
                 ? Path.GetFileName(args.ResultFilePath)
                 : ExtractFileNameFromUrl(downloadUri);
 
-            long? totalBytes = args.DownloadOperation.TotalBytesToReceive;
+            long? totalBytes = args.DownloadOperation?.TotalBytesToReceive;
             string referer = !string.IsNullOrWhiteSpace(sender?.Source) ? sender.Source : _lastKnownPageUrl;
 
             TriggerCustomDownloadOnUi(downloadUri, suggestedName, totalBytes, referer);
@@ -717,7 +737,7 @@ namespace NilpediaXbox
                 string resolvedFinalUrl;
 
                 HttpResponseMessage response;
-                using (var connectTimeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(35)))
+                using (var connectTimeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(45)))
                 using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, connectTimeoutCts.Token))
                 {
                     response = await SendWithSafeRedirectsAsync(downloadUrl, refererUrl, effectiveUa, linkedCts.Token);
@@ -977,6 +997,13 @@ namespace NilpediaXbox
             };
         }
 
+        private sealed class RedirectCookieEntry
+        {
+            public string Value { get; set; }
+            public string Domain { get; set; }
+            public bool SecureOnly { get; set; }
+        }
+
         private async Task<HttpResponseMessage> SendWithSafeRedirectsAsync(
             string initialUrl,
             string initialReferer,
@@ -986,6 +1013,7 @@ namespace NilpediaXbox
             const int maxRedirects = 10;
             string currentUrl = initialUrl;
             string currentReferer = initialReferer;
+            var redirectCookies = new List<RedirectCookieEntry>();
 
             for (int hop = 0; hop <= maxRedirects; hop++)
             {
@@ -994,7 +1022,7 @@ namespace NilpediaXbox
                     throw new InvalidOperationException("O servidor redirecionou para um endereço não permitido.");
                 }
 
-                string cookieHeader = await BuildCombinedCookieHeaderAsync(currentUrl, currentReferer);
+                string cookieHeader = await BuildCombinedCookieHeaderAsync(currentUrl, currentReferer, redirectCookies);
 
                 using (var request = new HttpRequestMessage(HttpMethod.Get, currentUrl))
                 {
@@ -1028,6 +1056,9 @@ namespace NilpediaXbox
                         return response;
                     }
 
+                    // Captura Set-Cookie emitido no próprio redirecionamento (ex: token temporário de download), isolado ao host/domínio de origem
+                    CaptureRedirectCookies(response, currentUrl, redirectCookies);
+
                     Uri location = response.Headers.Location;
                     response.Dispose();
 
@@ -1044,13 +1075,100 @@ namespace NilpediaXbox
                         throw new InvalidOperationException("O redirecionamento do servidor apontou para um protocolo não suportado.");
                     }
 
-                    // Se mudou de domínio, atualiza o Referer para o hop anterior apenas se HTTPS->HTTPS ou HTTP->*
                     currentReferer = currentUrl;
                     currentUrl = nextUri.AbsoluteUri;
                 }
             }
 
             throw new InvalidOperationException("Muitos redirecionamentos seguidos ao tentar baixar o arquivo.");
+        }
+
+        private static void CaptureRedirectCookies(
+            HttpResponseMessage response,
+            string responseUrl,
+            List<RedirectCookieEntry> jar)
+        {
+            try
+            {
+                Uri respUri;
+                if (!Uri.TryCreate(responseUrl, UriKind.Absolute, out respUri)) return;
+
+                IEnumerable<string> setCookieValues;
+                if (!response.Headers.TryGetValues("Set-Cookie", out setCookieValues)) return;
+
+                foreach (string rawHeader in setCookieValues)
+                {
+                    if (string.IsNullOrWhiteSpace(rawHeader)) continue;
+                    string[] parts = rawHeader.Split(';');
+                    if (parts.Length == 0) continue;
+
+                    string nameValue = parts[0].Trim();
+                    int eq = nameValue.IndexOf('=');
+                    if (eq <= 0) continue;
+
+                    string name = nameValue.Substring(0, eq).Trim();
+                    string value = nameValue.Substring(eq + 1).Trim();
+                    string domainScope = respUri.Host;
+                    bool secureOnly = false;
+                    bool isExpired = false;
+
+                    for (int i = 1; i < parts.Length; i++)
+                    {
+                        string attr = parts[i].Trim();
+                        if (string.Equals(attr, "Secure", StringComparison.OrdinalIgnoreCase))
+                        {
+                            secureOnly = true;
+                        }
+                        else if (attr.StartsWith("Domain=", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string rawDomain = attr.Substring(7).Trim().TrimStart('.');
+                            // Só aceita Domain se pertencer ao mesmo site registrável da resposta
+                            if (!string.IsNullOrWhiteSpace(rawDomain) &&
+                                SharesSameSiteDomain(respUri.Host, rawDomain) &&
+                                (string.Equals(respUri.Host, rawDomain, StringComparison.OrdinalIgnoreCase) ||
+                                 respUri.Host.EndsWith("." + rawDomain, StringComparison.OrdinalIgnoreCase)))
+                            {
+                                domainScope = rawDomain;
+                            }
+                        }
+                        else if (attr.StartsWith("Max-Age=", StringComparison.OrdinalIgnoreCase))
+                        {
+                            int maxAge;
+                            if (int.TryParse(attr.Substring(8).Trim(), out maxAge) && maxAge <= 0)
+                            {
+                                isExpired = true;
+                            }
+                        }
+                        else if (attr.StartsWith("Expires=", StringComparison.OrdinalIgnoreCase))
+                        {
+                            DateTimeOffset expiresAt;
+                            if (DateTimeOffset.TryParse(attr.Substring(8).Trim(), out expiresAt) && expiresAt <= DateTimeOffset.UtcNow)
+                            {
+                                isExpired = true;
+                            }
+                        }
+                    }
+
+                    string cookieKey = name;
+                    jar.RemoveAll(e =>
+                        string.Equals(e.Domain, domainScope, StringComparison.OrdinalIgnoreCase) &&
+                        e.Value.StartsWith(cookieKey + "=", StringComparison.Ordinal));
+
+                    if (!isExpired)
+                    {
+                        jar.Add(new RedirectCookieEntry
+                        {
+                            Domain = domainScope,
+                            Value = name + "=" + value,
+                            SecureOnly = secureOnly
+                        });
+                    }
+                }
+            }
+            catch
+            {
+                // Ignora Set-Cookie malformado
+            }
         }
 
         private bool IsBypassedForChallenge(string uri)
@@ -1078,9 +1196,9 @@ namespace NilpediaXbox
                 string urlToOpen = IsAllowedWebUri(preferredUrl) ? preferredUrl : fallbackUrl;
                 if (IsAllowedWebUri(urlToOpen) && Browser?.CoreWebView2 != null)
                 {
-                    // Libera a URL por 20s na Camada 1 para impedir loop de reabertura do modal ao abrir o desafio Cloudflare
+                    // Libera a URL por 120s na Camada 1 para impedir loop de reabertura do modal ao abrir o desafio Cloudflare
                     _bypassDownloadInterceptUrl = urlToOpen;
-                    _bypassDownloadInterceptUntilUtc = DateTime.UtcNow.AddSeconds(20);
+                    _bypassDownloadInterceptUntilUtc = DateTime.UtcNow.AddSeconds(120);
 
                     if (!string.Equals(Browser.CoreWebView2.Source, urlToOpen, StringComparison.OrdinalIgnoreCase))
                     {
@@ -1119,41 +1237,66 @@ namespace NilpediaXbox
             return false;
         }
 
-        private async Task<string> BuildCombinedCookieHeaderAsync(string targetUrl, string refererUrl)
+        private async Task<string> BuildCombinedCookieHeaderAsync(
+            string targetUrl,
+            string refererUrl,
+            List<RedirectCookieEntry> redirectCookies)
         {
             try
             {
-                if (Browser?.CoreWebView2?.CookieManager == null) return string.Empty;
+                var cookieMap = new Dictionary<string, string>(StringComparer.Ordinal);
+                Uri targetUri;
+                bool hasTargetUri = Uri.TryCreate(targetUrl, UriKind.Absolute, out targetUri);
 
-                var cookieMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-
-                // 1. Cookies da página de origem (ex: cf_clearance gerado na página antes do link final)
-                if (IsAllowedWebUri(refererUrl))
+                if (Browser?.CoreWebView2?.CookieManager != null && hasTargetUri)
                 {
-                    Uri refUri;
-                    Uri targetUri;
-                    if (Uri.TryCreate(refererUrl, UriKind.Absolute, out refUri) &&
-                        Uri.TryCreate(targetUrl, UriKind.Absolute, out targetUri) &&
-                        SharesSameSiteDomain(refUri.Host, targetUri.Host))
+                    // 1. Cookies da página de origem (ex: cf_clearance gerado na página antes do link final)
+                    if (IsAllowedWebUri(refererUrl))
                     {
-                        var refCookies = await Browser.CoreWebView2.CookieManager.GetCookiesAsync(refererUrl);
-                        if (refCookies != null)
+                        Uri refUri;
+                        if (Uri.TryCreate(refererUrl, UriKind.Absolute, out refUri) &&
+                            SharesSameSiteDomain(refUri.Host, targetUri.Host))
                         {
-                            foreach (var c in refCookies)
+                            var refCookies = await Browser.CoreWebView2.CookieManager.GetCookiesAsync(refererUrl);
+                            if (refCookies != null)
                             {
-                                cookieMap[c.Name] = c.Value;
+                                foreach (var c in refCookies)
+                                {
+                                    cookieMap[c.Name] = c.Value;
+                                }
                             }
+                        }
+                    }
+
+                    // 2. Cookies específicos do link de download (têm prioridade sobre referer)
+                    var targetCookies = await Browser.CoreWebView2.CookieManager.GetCookiesAsync(targetUrl);
+                    if (targetCookies != null)
+                    {
+                        foreach (var c in targetCookies)
+                        {
+                            cookieMap[c.Name] = c.Value;
                         }
                     }
                 }
 
-                // 2. Cookies específicos do link de download (têm prioridade)
-                var targetCookies = await Browser.CoreWebView2.CookieManager.GetCookiesAsync(targetUrl);
-                if (targetCookies != null)
+                // 3. Cookies emitidos via Set-Cookie durante saltos 301/302/303/307/308 (restritos ao domínio e Secure)
+                if (redirectCookies != null && redirectCookies.Count > 0 && hasTargetUri)
                 {
-                    foreach (var c in targetCookies)
+                    bool isHttps = string.Equals(targetUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+                    foreach (var rc in redirectCookies)
                     {
-                        cookieMap[c.Name] = c.Value;
+                        if (rc.SecureOnly && !isHttps) continue;
+                        bool domainMatches = string.Equals(targetUri.Host, rc.Domain, StringComparison.OrdinalIgnoreCase) ||
+                                             targetUri.Host.EndsWith("." + rc.Domain, StringComparison.OrdinalIgnoreCase);
+                        if (!domainMatches) continue;
+
+                        int eq = rc.Value.IndexOf('=');
+                        if (eq > 0)
+                        {
+                            string cName = rc.Value.Substring(0, eq);
+                            string cVal = rc.Value.Substring(eq + 1);
+                            cookieMap[cName] = cVal;
+                        }
                     }
                 }
 
@@ -1481,60 +1624,107 @@ namespace NilpediaXbox
 
         private void UpdateNavigationButtons()
         {
-            if (Browser?.CoreWebView2 == null) return;
-            BtnBack.IsEnabled = Browser.CoreWebView2.CanGoBack;
-            BtnForward.IsEnabled = Browser.CoreWebView2.CanGoForward;
+            try
+            {
+                if (Browser?.CoreWebView2 == null)
+                {
+                    BtnBack.IsEnabled = false;
+                    BtnForward.IsEnabled = false;
+                    return;
+                }
+                BtnBack.IsEnabled = Browser.CoreWebView2.CanGoBack;
+                BtnForward.IsEnabled = Browser.CoreWebView2.CanGoForward;
+            }
+            catch
+            {
+                BtnBack.IsEnabled = false;
+                BtnForward.IsEnabled = false;
+            }
         }
 
         private void BtnBack_Click(object sender, RoutedEventArgs e)
         {
-            if (Browser?.CoreWebView2 != null && Browser.CoreWebView2.CanGoBack)
+            try
             {
-                Browser.CoreWebView2.GoBack();
+                if (Browser?.CoreWebView2 != null && Browser.CoreWebView2.CanGoBack)
+                {
+                    Browser.CoreWebView2.GoBack();
+                }
+            }
+            catch (Exception ex)
+            {
+                _isWebViewInitialized = false;
+                ShowStatusMessage($"⚠ Não foi possível voltar ({ex.Message}). Clique em 🏠 Nilpédia.", string.Empty, true);
             }
         }
 
         private void BtnForward_Click(object sender, RoutedEventArgs e)
         {
-            if (Browser?.CoreWebView2 != null && Browser.CoreWebView2.CanGoForward)
+            try
             {
-                Browser.CoreWebView2.GoForward();
+                if (Browser?.CoreWebView2 != null && Browser.CoreWebView2.CanGoForward)
+                {
+                    Browser.CoreWebView2.GoForward();
+                }
+            }
+            catch (Exception ex)
+            {
+                _isWebViewInitialized = false;
+                ShowStatusMessage($"⚠ Não foi possível avançar ({ex.Message}). Clique em 🏠 Nilpédia.", string.Empty, true);
             }
         }
 
         private void BtnHome_Click(object sender, RoutedEventArgs e)
         {
-            if (Browser?.CoreWebView2 != null)
+            _bypassDownloadInterceptUrl = string.Empty;
+            _showingStartupWarning = false;
+            try
             {
-                AttachCoreWebViewEvents(Browser.CoreWebView2);
-                Browser.CoreWebView2.Navigate(NilpediaUrl);
+                if (Browser?.CoreWebView2 != null)
+                {
+                    AttachCoreWebViewEvents(Browser.CoreWebView2);
+                    Browser.CoreWebView2.Navigate(NilpediaUrl);
+                }
+                else if (Browser != null)
+                {
+                    AddressText.Text = "Carregando Nilpédia...";
+                    Browser.Source = new Uri(NilpediaUrl);
+                }
             }
-            else if (Browser != null)
+            catch (Exception ex)
             {
-                AddressText.Text = "Carregando Nilpédia...";
-                Browser.Source = new Uri(NilpediaUrl);
+                _isWebViewInitialized = false;
+                ShowStatusMessage($"⚠ O navegador precisou reiniciar ({ex.Message}). Feche e abra o app se a página não voltar.", string.Empty, true);
             }
         }
 
         private void BtnReload_Click(object sender, RoutedEventArgs e)
         {
-            if (Browser?.CoreWebView2 != null)
+            try
             {
-                AttachCoreWebViewEvents(Browser.CoreWebView2);
-                if (string.IsNullOrWhiteSpace(Browser.CoreWebView2.Source) ||
-                    string.Equals(Browser.CoreWebView2.Source, "about:blank", StringComparison.OrdinalIgnoreCase))
+                if (Browser?.CoreWebView2 != null)
                 {
-                    Browser.CoreWebView2.Navigate(NilpediaUrl);
+                    AttachCoreWebViewEvents(Browser.CoreWebView2);
+                    if (string.IsNullOrWhiteSpace(Browser.CoreWebView2.Source) ||
+                        string.Equals(Browser.CoreWebView2.Source, "about:blank", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Browser.CoreWebView2.Navigate(NilpediaUrl);
+                    }
+                    else
+                    {
+                        Browser.CoreWebView2.Reload();
+                    }
                 }
-                else
+                else if (Browser != null)
                 {
-                    Browser.CoreWebView2.Reload();
+                    AddressText.Text = "Carregando Nilpédia...";
+                    Browser.Source = new Uri(NilpediaUrl);
                 }
             }
-            else if (Browser != null)
+            catch (Exception ex)
             {
-                AddressText.Text = "Carregando Nilpédia...";
-                Browser.Source = new Uri(NilpediaUrl);
+                _isWebViewInitialized = false;
+                ShowStatusMessage($"⚠ Não foi possível recarregar ({ex.Message}). Clique em 🏠 Nilpédia ou reinicie o app.", string.Empty, true);
             }
         }
 
@@ -1551,7 +1741,8 @@ namespace NilpediaXbox
                 Text = !string.IsNullOrWhiteSpace(_lastTriggeredDownloadUrl)
                     ? _lastTriggeredDownloadUrl
                     : (Browser?.CoreWebView2?.Source ?? string.Empty),
-                Width = 540
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                MinWidth = 420
             };
 
             var dialog = new ContentDialog
@@ -1647,7 +1838,8 @@ namespace NilpediaXbox
         private async void BtnExtractLast_Click(object sender, RoutedEventArgs e)
         {
             if (_isDialogOpen || _isBusy) return;
-            if (string.IsNullOrWhiteSpace(_lastDownloadedArchivePath) || !File.Exists(_lastDownloadedArchivePath))
+            bool existsArchive = await CheckArchiveFileExistsAsync(_lastDownloadedArchivePath);
+            if (!existsArchive)
             {
                 ShowStatusMessage("⚠ O arquivo baixado não foi encontrado para extração.", string.Empty, true);
                 BtnExtractLast.Visibility = Visibility.Collapsed;
@@ -1709,6 +1901,29 @@ namespace NilpediaXbox
             }
         }
 
+        private static async Task<bool> CheckArchiveFileExistsAsync(string filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath)) return false;
+            try
+            {
+                if (File.Exists(filePath)) return true;
+            }
+            catch
+            {
+                // Fallback WinRT abaixo (Xbox USB)
+            }
+
+            try
+            {
+                StorageFile sf = await StorageFile.GetFileFromPathAsync(filePath);
+                return sf != null;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private async Task StartStandaloneExtractionAsync(
             string archiveFilePath,
             string destinationFolderPath,
@@ -1754,6 +1969,7 @@ namespace NilpediaXbox
         {
             if (_isBusy || _pendingRetry == null) return;
 
+            _bypassDownloadInterceptUrl = string.Empty;
             PendingRetryInfo retry = _pendingRetry;
             string currentReferer = Browser?.CoreWebView2?.Source;
             string effectiveReferer = IsAllowedWebUri(currentReferer) ? currentReferer : retry.RefererUrl;
