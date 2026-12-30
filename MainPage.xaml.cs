@@ -47,7 +47,7 @@ namespace NilpediaXbox
             "application/x-compressed",
             "application/x-tar",
             "application/msix",
-            "application/vns.ms-appx",
+            "application/vnd.ms-appx",
             "application/vnd.android.package-archive",
             "application/force-download",
             "application/x-download"
@@ -112,6 +112,10 @@ namespace NilpediaXbox
         private string _lastDownloadedFolderPath;
         private StorageFolder _lastDownloadedStorageFolder;
 
+        // Libera temporariamente uma URL de download para abrir a tela do Cloudflare sem loop no modal
+        private string _bypassDownloadInterceptUrl = string.Empty;
+        private DateTime _bypassDownloadInterceptUntilUtc = DateTime.MinValue;
+
         // Estado para botão "Tentar Novamente" após verificação Cloudflare
         private PendingRetryInfo _pendingRetry;
 
@@ -139,8 +143,7 @@ namespace NilpediaXbox
         {
             var handler = new HttpClientHandler
             {
-                AllowAutoRedirect = true,
-                MaxAutomaticRedirections = 10,
+                AllowAutoRedirect = false, // Redirecionamentos seguidos manualmente com isolamento de cookies por domínio
                 AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
                 UseCookies = false // Cookies são enviados explicitamente via CookieManager do WebView2 (inclui cf_clearance)
             };
@@ -159,7 +162,7 @@ namespace NilpediaXbox
                 return;
             }
 
-            await InitializeWebViewWithRetryAsync();
+            await InitializeWebViewOnceAsync();
         }
 
         private void Browser_CoreWebView2Initialized(
@@ -170,9 +173,15 @@ namespace NilpediaXbox
             {
                 _webViewInitException = args.Exception;
             }
+
+            // Se o CoreWebView2 ficou pronto depois via Browser.Source, anexa os eventos e navega
+            if (!_isWebViewInitialized && Browser?.CoreWebView2 != null)
+            {
+                AttachCoreWebViewEvents(Browser.CoreWebView2);
+            }
         }
 
-        private async Task InitializeWebViewWithRetryAsync()
+        private async Task InitializeWebViewOnceAsync()
         {
             if (_isWebViewInitialized || _isWebViewInitializing)
             {
@@ -185,104 +194,127 @@ namespace NilpediaXbox
             try
             {
                 SetLoading(true);
+                AddressText.Text = "[1/3] Iniciando motor WebView2 no Xbox...";
 
-                // Captura a exceção real do WinUI 2.8 caso EnsureCoreWebView2Async retorne com CoreWebView2 == null
                 Browser.CoreWebView2Initialized -= Browser_CoreWebView2Initialized;
                 Browser.CoreWebView2Initialized += Browser_CoreWebView2Initialized;
 
-                // Até 2 tentativas automáticas para evitar falhas transitórias de inicialização no Xbox Dev Mode
-                for (int attempt = 1; attempt <= 2; attempt++)
+                // Chama EnsureCoreWebView2Async UMA única vez com timeout de 12s (chamar em loop trava o WinUI 2.8)
+                Task initTask = Browser.EnsureCoreWebView2Async().AsTask();
+                Task completed = await Task.WhenAny(initTask, Task.Delay(12000));
+
+                if (completed != initTask)
                 {
-                    _webViewInitException = null;
-                    await Browser.EnsureCoreWebView2Async();
+                    // Evita UnobservedTaskException caso initTask falhe após o timeout
+                    var _ = initTask.ContinueWith(t => { var ignoredEx = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
 
-                    if (Browser.CoreWebView2 != null)
+                    // Timeout: tenta o fallback oficial via Browser.Source antes de reportar erro
+                    AddressText.Text = "[Fallback] Tentando carregar via WebView2.Source...";
+                    try
                     {
-                        break;
+                        Browser.Source = new Uri(NilpediaUrl);
+                    }
+                    catch
+                    {
+                        // Reportado abaixo
                     }
 
-                    if (attempt < 2)
+                    await Task.Delay(2500);
+                    if (Browser.CoreWebView2 == null)
                     {
-                        await Task.Delay(800);
+                        SetLoading(false);
+                        string extraErr = _webViewInitException != null
+                            ? $" ({_webViewInitException.Message} | 0x{_webViewInitException.HResult:X8})"
+                            : string.Empty;
+                        ShowStatusMessage(
+                            $"⚠ O motor WebView2 demorou demais para responder no Xbox{extraErr}. Confirme no Dev Home que App type = App e reinicie o console.",
+                            "Dica: clique em 🏠 Nilpédia ou faça reinstalação limpa se continuar.",
+                            true);
+                        return;
                     }
+
+                    // Se Browser.Source já inicializou o CoreWebView2, apenas garante os eventos e NÃO navega uma segunda vez
+                    AttachCoreWebViewEvents(Browser.CoreWebView2);
+                    return;
                 }
+
+                // Propaga eventual exceção lançada pela Task concluída
+                await initTask;
 
                 var core = Browser.CoreWebView2;
                 if (core == null)
                 {
                     string realCause = _webViewInitException != null
                         ? $"{_webViewInitException.Message} (0x{_webViewInitException.HResult:X8})"
-                        : "O Xbox não permitiu iniciar o motor Edge WebView2 (CoreWebView2 retornou nulo).";
+                        : "CoreWebView2 retornou nulo sem exceção.";
 
                     throw new InvalidOperationException(
                         $"{realCause}\n\n" +
-                        "Verifique no Dev Home do Xbox:\n" +
-                        "1. Pressione o botão View no ícone do Nilpédia - View details - App type deve estar em 'App' (NUNCA em 'Game').\n" +
-                        "2. Após trocar para 'App', reinicie o console (Restart console) antes de abrir o aplicativo.");
+                        "No Dev Home do Xbox:\n" +
+                        "1. Destaque o Nilpédia, aperte View -> View details -> App type = App (nunca Game).\n" +
+                        "2. Reinicie o console (Restart console) antes de abrir o app.");
                 }
 
-                var settings = core.Settings;
-                if (settings != null)
-                {
-                    TryApplySetting(() => settings.IsStatusBarEnabled = false);
-                    TryApplySetting(() => settings.AreDefaultContextMenusEnabled = true);
-                    TryApplySetting(() => settings.AreDevToolsEnabled = false);
-                    TryApplySetting(() => settings.IsScriptEnabled = true);
-                    TryApplySetting(() => settings.AreDefaultScriptDialogsEnabled = true);
-                    TryApplySetting(() => settings.IsWebMessageEnabled = true);
-
-                    // NÃO sobrescreve settings.UserAgent com versão fixa para manter alinhamento com Sec-CH-UA / Cloudflare
-                    TryApplySetting(() =>
-                    {
-                        if (!string.IsNullOrWhiteSpace(settings.UserAgent))
-                        {
-                            _runtimeUserAgent = settings.UserAgent;
-                        }
-                    });
-                }
-
-                core.NavigationStarting += Core_NavigationStarting;
-                core.NavigationCompleted += Core_NavigationCompleted;
-                core.NewWindowRequested += Core_NewWindowRequested;
-                core.DownloadStarting += Core_DownloadStarting;
-                core.WebResourceResponseReceived += Core_WebResourceResponseReceived;
-
-                _isWebViewInitialized = true;
+                AttachCoreWebViewEvents(core);
+                AddressText.Text = "[2/3] WebView2 pronto — carregando Nilpédia...";
                 core.Navigate(NilpediaUrl);
             }
             catch (Exception ex)
             {
                 SetLoading(false);
-                _isDialogOpen = true;
-                ContentDialogResult res = ContentDialogResult.None;
-                try
-                {
-                    var dlg = new ContentDialog
-                    {
-                        Title = "Erro ao iniciar o WebView2",
-                        Content = $"Não foi possível inicializar o navegador interno:\n\n{ex.Message}",
-                        PrimaryButtonText = "Tentar Novamente",
-                        CloseButtonText = "Fechar",
-                        DefaultButton = ContentDialogButton.Primary
-                    };
-                    res = await dlg.ShowAsync();
-                }
-                finally
-                {
-                    _isDialogOpen = false;
-                }
-
-                if (res == ContentDialogResult.Primary)
-                {
-                    _isWebViewInitializing = false;
-                    await InitializeWebViewWithRetryAsync();
-                    return;
-                }
+                AddressText.Text = "Falha ao iniciar o WebView2";
+                ShowStatusMessage($"⚠ Erro ao iniciar o WebView2: {ex.Message}", string.Empty, true);
             }
             finally
             {
                 _isWebViewInitializing = false;
             }
+        }
+
+        private void AttachCoreWebViewEvents(CoreWebView2 core)
+        {
+            if (core == null || _isWebViewInitialized)
+            {
+                return;
+            }
+
+            var settings = core.Settings;
+            if (settings != null)
+            {
+                TryApplySetting(() => settings.IsStatusBarEnabled = false);
+                TryApplySetting(() => settings.AreDefaultContextMenusEnabled = true);
+                TryApplySetting(() => settings.AreDevToolsEnabled = false);
+
+                // Mantém o User-Agent nativo do Edge do Xbox para alinhamento com Sec-CH-UA / Cloudflare
+                TryApplySetting(() =>
+                {
+                    if (!string.IsNullOrWhiteSpace(settings.UserAgent))
+                    {
+                        _runtimeUserAgent = settings.UserAgent;
+                    }
+                });
+            }
+
+            core.NavigationStarting += Core_NavigationStarting;
+            core.NavigationCompleted += Core_NavigationCompleted;
+            core.NewWindowRequested += Core_NewWindowRequested;
+            core.DownloadStarting += Core_DownloadStarting;
+            core.WebResourceResponseReceived += Core_WebResourceResponseReceived;
+            core.ProcessFailed += Core_ProcessFailed;
+
+            _isWebViewInitialized = true;
+        }
+
+        private void Core_ProcessFailed(CoreWebView2 sender, CoreWebView2ProcessFailedEventArgs args)
+        {
+            var ignored = Dispatcher.RunAsync(CoreDispatcherPriority.Normal, () =>
+            {
+                SetLoading(false);
+                ShowStatusMessage(
+                    $"⚠ O processo do navegador encerrou inesperadamente ({args.ProcessFailedKind}). Clique em 🏠 Nilpédia ou 🔄 para recarregar.",
+                    string.Empty,
+                    true);
+            });
         }
 
         private static void TryApplySetting(Action applyAction)
@@ -293,7 +325,7 @@ namespace NilpediaXbox
             }
             catch
             {
-                // Ignora configuração não suportada pela versão do runtime WebView2 do console
+                // Ignora configuração não suportada pelo runtime WebView2 do console
             }
         }
 
@@ -308,6 +340,12 @@ namespace NilpediaXbox
 
         private void Core_NavigationStarting(CoreWebView2 sender, CoreWebView2NavigationStartingEventArgs args)
         {
+            // Permite frames internos about:blank sem cancelar a inicialização do navegador
+            if (string.Equals(args.Uri, "about:blank", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
             if (!IsAllowedWebUri(args.Uri))
             {
                 args.Cancel = true;
@@ -323,12 +361,21 @@ namespace NilpediaXbox
                 return;
             }
 
+            // Se esta URL foi liberada para resolver verificação Cloudflare no navegador, deixa carregar normalmente
+            if (IsBypassedForChallenge(args.Uri))
+            {
+                _pendingNavigationUri = args.Uri;
+                SetLoading(true);
+                AddressText.Text = args.Uri;
+                return;
+            }
+
             // CAMADA 1: Intercepta apenas links diretos inequívocos de ROMs/arquivos compactados
             if (IsDirectDownloadUrl(args.Uri))
             {
                 args.Cancel = true;
                 SetLoading(false);
-                string referer = !string.IsNullOrWhiteSpace(sender.Source) ? sender.Source : _lastKnownPageUrl;
+                string referer = !string.IsNullOrWhiteSpace(sender?.Source) ? sender.Source : _lastKnownPageUrl;
                 TriggerCustomDownloadOnUi(args.Uri, ExtractFileNameFromUrl(args.Uri), null, referer);
                 return;
             }
@@ -340,18 +387,35 @@ namespace NilpediaXbox
 
         private async void Core_NavigationCompleted(CoreWebView2 sender, CoreWebView2NavigationCompletedEventArgs args)
         {
+            string attemptedUri = !string.IsNullOrWhiteSpace(sender?.Source) ? sender.Source : _pendingNavigationUri;
             _pendingNavigationUri = string.Empty;
             SetLoading(false);
             UpdateNavigationButtons();
 
-            if (!string.IsNullOrWhiteSpace(sender.Source))
+            if (!string.IsNullOrWhiteSpace(sender?.Source))
             {
                 AddressText.Text = sender.Source;
                 _lastKnownPageUrl = sender.Source;
             }
 
+            if (args != null && !args.IsSuccess)
+            {
+                bool recentDownloadIntercept = (DateTime.UtcNow - _lastTriggeredDownloadUtc).TotalSeconds < 6.0;
+                bool isIgnorableCancel = args.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled ||
+                                         (recentDownloadIntercept && args.WebErrorStatus == CoreWebView2WebErrorStatus.ConnectionAborted);
+
+                if (!isIgnorableCancel)
+                {
+                    ShowStatusMessage(
+                        $"⚠ Falha ao carregar a página ({args.WebErrorStatus}). Verifique a internet do Xbox ou clique em 🔄.",
+                        attemptedUri ?? NilpediaUrl,
+                        true);
+                }
+                return;
+            }
+
             // Captura uma vez o User-Agent real emitido pelo Chromium do Xbox para usar o mesmo no HttpClient (compatibilidade cf_clearance)
-            if (string.IsNullOrWhiteSpace(_runtimeUserAgent))
+            if (string.IsNullOrWhiteSpace(_runtimeUserAgent) && sender != null)
             {
                 await CaptureRuntimeUserAgentAsync(sender);
             }
@@ -401,9 +465,9 @@ namespace NilpediaXbox
             }
 
             // CAMADA 2: Link target="_blank" que já aponta diretamente para uma ROM/arquivo compactado
-            if (IsDirectDownloadUrl(args.Uri))
+            if (!IsBypassedForChallenge(args.Uri) && IsDirectDownloadUrl(args.Uri))
             {
-                string referer = !string.IsNullOrWhiteSpace(sender.Source) ? sender.Source : _lastKnownPageUrl;
+                string referer = !string.IsNullOrWhiteSpace(sender?.Source) ? sender.Source : _lastKnownPageUrl;
                 TriggerCustomDownloadOnUi(args.Uri, ExtractFileNameFromUrl(args.Uri), null, referer);
                 return;
             }
@@ -428,7 +492,7 @@ namespace NilpediaXbox
                 : ExtractFileNameFromUrl(downloadUri);
 
             long? totalBytes = args.DownloadOperation.TotalBytesToReceive;
-            string referer = !string.IsNullOrWhiteSpace(sender.Source) ? sender.Source : _lastKnownPageUrl;
+            string referer = !string.IsNullOrWhiteSpace(sender?.Source) ? sender.Source : _lastKnownPageUrl;
 
             TriggerCustomDownloadOnUi(downloadUri, suggestedName, totalBytes, referer);
         }
@@ -522,7 +586,7 @@ namespace NilpediaXbox
                     ? dispositionFileName
                     : ExtractFileNameFromUrl(uri);
 
-                string referer = !string.IsNullOrWhiteSpace(sender.Source) ? sender.Source : _lastKnownPageUrl;
+                string referer = !string.IsNullOrWhiteSpace(sender?.Source) ? sender.Source : _lastKnownPageUrl;
 
                 if (string.Equals(secFetchDest, "document", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(uri, _pendingNavigationUri, StringComparison.OrdinalIgnoreCase))
@@ -650,37 +714,19 @@ namespace NilpediaXbox
             try
             {
                 string effectiveUa = GetEffectiveUserAgent();
-                string cookieHeader = await BuildCombinedCookieHeaderAsync(downloadUrl, refererUrl);
+                string resolvedFinalUrl;
 
-                using (var request = new HttpRequestMessage(HttpMethod.Get, downloadUrl))
+                HttpResponseMessage response;
+                using (var connectTimeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(35)))
+                using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, connectTimeoutCts.Token))
                 {
-                    request.Headers.TryAddWithoutValidation("User-Agent", effectiveUa);
-                    request.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-                    request.Headers.TryAddWithoutValidation("Accept-Language", "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7");
-                    request.Headers.TryAddWithoutValidation("Sec-Fetch-Dest", "document");
-                    request.Headers.TryAddWithoutValidation("Sec-Fetch-Mode", "navigate");
-                    request.Headers.TryAddWithoutValidation("Sec-Fetch-User", "?1");
-                    request.Headers.TryAddWithoutValidation("Upgrade-Insecure-Requests", "1");
+                    response = await SendWithSafeRedirectsAsync(downloadUrl, refererUrl, effectiveUa, linkedCts.Token);
+                }
 
-                    if (!string.IsNullOrWhiteSpace(cookieHeader))
-                    {
-                        request.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
-                    }
+                resolvedFinalUrl = response.RequestMessage?.RequestUri?.AbsoluteUri ?? downloadUrl;
 
-                    if (IsAllowedWebUri(refererUrl))
-                    {
-                        request.Headers.TryAddWithoutValidation("Referer", refererUrl);
-                    }
-
-                    HttpResponseMessage response;
-                    using (var connectTimeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(35)))
-                    using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, connectTimeoutCts.Token))
-                    {
-                        response = await SharedHttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, linkedCts.Token);
-                    }
-
-                    using (response)
-                    {
+                using (response)
+                {
                         bool isCloudflareHeader = IsCloudflareChallengeResponse(response);
 
                         if (!response.IsSuccessStatusCode)
@@ -689,21 +735,25 @@ namespace NilpediaXbox
                             {
                                 cloudflareBlocked = true;
                                 SavePendingRetry(downloadUrl, refererUrl, targetFolderPath, targetStorageFolder, targetFileName, allowServerFilenameOverride, autoExtract, deleteArchiveAfterExtract, extractIntoSubfolder);
-                                OpenForCloudflareVerification(refererUrl, downloadUrl);
+                                OpenForCloudflareVerification(resolvedFinalUrl, refererUrl);
                                 throw new Exception($"Verificação de segurança (Cloudflare / HTTP {(int)response.StatusCode}). Complete a verificação na página acima e clique em '🔄 Tentar Novamente'.");
                             }
 
                             throw new Exception($"Servidor recusou o download (HTTP {(int)response.StatusCode} {response.ReasonPhrase}).");
                         }
 
-                        // Evita gravar página HTML (ex: tela de verificação Cloudflare/captcha) como se fosse uma ROM
-                        string mediaType = response.Content.Headers.ContentType?.MediaType ?? string.Empty;
-                        if (string.Equals(mediaType, "text/html", StringComparison.OrdinalIgnoreCase))
+                        // Evita gravar página HTML/XHTML ou resposta texto curta de erro como se fosse uma ROM
+                        string mediaType = (response.Content.Headers.ContentType?.MediaType ?? string.Empty).Trim().ToLowerInvariant();
+                        bool isHtmlPage = mediaType == "text/html" || mediaType == "application/xhtml+xml";
+                        bool isUnexpectedTextForBinary = mediaType.StartsWith("text/", StringComparison.OrdinalIgnoreCase) &&
+                                                         IsBinaryFileExtension(targetFileName);
+
+                        if (isHtmlPage || isUnexpectedTextForBinary)
                         {
                             cloudflareBlocked = true;
                             SavePendingRetry(downloadUrl, refererUrl, targetFolderPath, targetStorageFolder, targetFileName, allowServerFilenameOverride, autoExtract, deleteArchiveAfterExtract, extractIntoSubfolder);
-                            OpenForCloudflareVerification(downloadUrl, refererUrl);
-                            throw new Exception("O site abriu uma página de verificação/Cloudflare em vez do arquivo direto. Passe a verificação na tela acima e clique em '🔄 Tentar Novamente'.");
+                            OpenForCloudflareVerification(resolvedFinalUrl, refererUrl);
+                            throw new Exception("O link retornou uma página web/verificação em vez do arquivo direto. Passe a verificação na tela acima e clique em '🔄 Tentar Novamente'.");
                         }
 
                         // Se o servidor informou o nome real em Content-Disposition e o usuário não renomeou manualmente, aproveita o nome real
@@ -817,7 +867,6 @@ namespace NilpediaXbox
                                 BtnExtractLast.Visibility = Visibility.Collapsed;
                             }
                         }
-                    }
                 }
             }
             catch (OperationCanceledException)
@@ -928,6 +977,100 @@ namespace NilpediaXbox
             };
         }
 
+        private async Task<HttpResponseMessage> SendWithSafeRedirectsAsync(
+            string initialUrl,
+            string initialReferer,
+            string effectiveUa,
+            CancellationToken ct)
+        {
+            const int maxRedirects = 10;
+            string currentUrl = initialUrl;
+            string currentReferer = initialReferer;
+
+            for (int hop = 0; hop <= maxRedirects; hop++)
+            {
+                if (!IsAllowedWebUri(currentUrl))
+                {
+                    throw new InvalidOperationException("O servidor redirecionou para um endereço não permitido.");
+                }
+
+                string cookieHeader = await BuildCombinedCookieHeaderAsync(currentUrl, currentReferer);
+
+                using (var request = new HttpRequestMessage(HttpMethod.Get, currentUrl))
+                {
+                    request.Headers.TryAddWithoutValidation("User-Agent", effectiveUa);
+                    request.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+                    request.Headers.TryAddWithoutValidation("Accept-Language", "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7");
+                    request.Headers.TryAddWithoutValidation("Sec-Fetch-Dest", "document");
+                    request.Headers.TryAddWithoutValidation("Sec-Fetch-Mode", "navigate");
+                    request.Headers.TryAddWithoutValidation("Sec-Fetch-User", "?1");
+                    request.Headers.TryAddWithoutValidation("Upgrade-Insecure-Requests", "1");
+
+                    if (!string.IsNullOrWhiteSpace(cookieHeader))
+                    {
+                        request.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
+                    }
+
+                    // Não envia Referer se houver downgrade de HTTPS para HTTP
+                    if (IsAllowedWebUri(currentReferer) &&
+                        !(currentReferer.StartsWith("https://", StringComparison.OrdinalIgnoreCase) &&
+                          currentUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        request.Headers.TryAddWithoutValidation("Referer", currentReferer);
+                    }
+
+                    HttpResponseMessage response = await SharedHttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+                    int code = (int)response.StatusCode;
+                    bool isRedirect = code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
+
+                    if (!isRedirect)
+                    {
+                        return response;
+                    }
+
+                    Uri location = response.Headers.Location;
+                    response.Dispose();
+
+                    if (location == null)
+                    {
+                        throw new InvalidOperationException($"O servidor retornou redirecionamento HTTP {code} sem endereço de destino.");
+                    }
+
+                    Uri baseUri = new Uri(currentUrl);
+                    Uri nextUri = location.IsAbsoluteUri ? location : new Uri(baseUri, location);
+
+                    if (!IsAllowedWebUri(nextUri.AbsoluteUri))
+                    {
+                        throw new InvalidOperationException("O redirecionamento do servidor apontou para um protocolo não suportado.");
+                    }
+
+                    // Se mudou de domínio, atualiza o Referer para o hop anterior apenas se HTTPS->HTTPS ou HTTP->*
+                    currentReferer = currentUrl;
+                    currentUrl = nextUri.AbsoluteUri;
+                }
+            }
+
+            throw new InvalidOperationException("Muitos redirecionamentos seguidos ao tentar baixar o arquivo.");
+        }
+
+        private bool IsBypassedForChallenge(string uri)
+        {
+            if (string.IsNullOrWhiteSpace(_bypassDownloadInterceptUrl)) return false;
+            if (DateTime.UtcNow > _bypassDownloadInterceptUntilUtc)
+            {
+                _bypassDownloadInterceptUrl = string.Empty;
+                return false;
+            }
+            return string.Equals(uri, _bypassDownloadInterceptUrl, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsBinaryFileExtension(string fileName)
+        {
+            if (string.IsNullOrWhiteSpace(fileName)) return false;
+            string ext = Path.GetExtension(fileName);
+            return !string.IsNullOrEmpty(ext) && DirectDownloadExtensions.Contains(ext);
+        }
+
         private void OpenForCloudflareVerification(string preferredUrl, string fallbackUrl)
         {
             try
@@ -935,7 +1078,10 @@ namespace NilpediaXbox
                 string urlToOpen = IsAllowedWebUri(preferredUrl) ? preferredUrl : fallbackUrl;
                 if (IsAllowedWebUri(urlToOpen) && Browser?.CoreWebView2 != null)
                 {
-                    // Só navega se o navegador ainda não estiver nessa página
+                    // Libera a URL por 20s na Camada 1 para impedir loop de reabertura do modal ao abrir o desafio Cloudflare
+                    _bypassDownloadInterceptUrl = urlToOpen;
+                    _bypassDownloadInterceptUntilUtc = DateTime.UtcNow.AddSeconds(20);
+
                     if (!string.Equals(Browser.CoreWebView2.Source, urlToOpen, StringComparison.OrdinalIgnoreCase))
                     {
                         Browser.CoreWebView2.Navigate(urlToOpen);
@@ -1020,18 +1166,38 @@ namespace NilpediaXbox
             }
         }
 
+        private static readonly HashSet<string> CommonMultiPartPublicSuffixes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "com.br", "net.br", "org.br", "gov.br", "edu.br", "inf.br",
+            "co.uk", "org.uk", "net.uk", "ac.uk", "gov.uk",
+            "com.au", "net.au", "org.au", "co.jp", "co.nz", "co.za",
+            "com.mx", "com.ar", "com.pt", "co.in", "com.cn"
+        };
+
         private static bool SharesSameSiteDomain(string hostA, string hostB)
         {
             if (string.IsNullOrWhiteSpace(hostA) || string.IsNullOrWhiteSpace(hostB)) return false;
             if (string.Equals(hostA, hostB, StringComparison.OrdinalIgnoreCase)) return true;
 
-            string[] partsA = hostA.Split('.');
-            string[] partsB = hostB.Split('.');
-            if (partsA.Length < 2 || partsB.Length < 2) return false;
+            string siteA = GetRegistrableSite(hostA);
+            string siteB = GetRegistrableSite(hostB);
+            if (string.IsNullOrEmpty(siteA) || string.IsNullOrEmpty(siteB)) return false;
 
-            string rootA = partsA[partsA.Length - 2] + "." + partsA[partsA.Length - 1];
-            string rootB = partsB[partsB.Length - 2] + "." + partsB[partsB.Length - 1];
-            return string.Equals(rootA, rootB, StringComparison.OrdinalIgnoreCase);
+            return string.Equals(siteA, siteB, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string GetRegistrableSite(string host)
+        {
+            string[] parts = host.Trim().TrimEnd('.').Split('.');
+            if (parts.Length < 2) return string.Empty;
+
+            string lastTwo = parts[parts.Length - 2] + "." + parts[parts.Length - 1];
+            if (CommonMultiPartPublicSuffixes.Contains(lastTwo))
+            {
+                if (parts.Length < 3) return string.Empty;
+                return parts[parts.Length - 3] + "." + lastTwo;
+            }
+            return lastTwo;
         }
 
         private static async Task CleanupPartialFileAsync(string win32Path, StorageFile storageFile)
@@ -1338,12 +1504,38 @@ namespace NilpediaXbox
 
         private void BtnHome_Click(object sender, RoutedEventArgs e)
         {
-            Browser?.CoreWebView2?.Navigate(NilpediaUrl);
+            if (Browser?.CoreWebView2 != null)
+            {
+                AttachCoreWebViewEvents(Browser.CoreWebView2);
+                Browser.CoreWebView2.Navigate(NilpediaUrl);
+            }
+            else if (Browser != null)
+            {
+                AddressText.Text = "Carregando Nilpédia...";
+                Browser.Source = new Uri(NilpediaUrl);
+            }
         }
 
         private void BtnReload_Click(object sender, RoutedEventArgs e)
         {
-            Browser?.CoreWebView2?.Reload();
+            if (Browser?.CoreWebView2 != null)
+            {
+                AttachCoreWebViewEvents(Browser.CoreWebView2);
+                if (string.IsNullOrWhiteSpace(Browser.CoreWebView2.Source) ||
+                    string.Equals(Browser.CoreWebView2.Source, "about:blank", StringComparison.OrdinalIgnoreCase))
+                {
+                    Browser.CoreWebView2.Navigate(NilpediaUrl);
+                }
+                else
+                {
+                    Browser.CoreWebView2.Reload();
+                }
+            }
+            else if (Browser != null)
+            {
+                AddressText.Text = "Carregando Nilpédia...";
+                Browser.Source = new Uri(NilpediaUrl);
+            }
         }
 
         private async void BtnDirectDownload_Click(object sender, RoutedEventArgs e)

@@ -288,7 +288,7 @@ namespace NilpediaXbox
                 // No modo Extrair USB, também lista arquivos .zip, .rar e .7z da pasta atual
                 if (DialogMode == FolderDialogMode.SelectArchiveToExtract)
                 {
-                    var archives = Directory.GetFiles(path)
+                    var archives = Directory.EnumerateFiles(path)
                         .Where(ArchiveExtractor.IsSupportedArchive)
                         .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase);
 
@@ -652,27 +652,38 @@ namespace NilpediaXbox
 
         public static string SanitizeFileName(string rawName)
         {
-            string name = Path.GetFileName((rawName ?? string.Empty).Trim());
+            string trimmed = (rawName ?? string.Empty).Trim().Replace('\\', '/');
+            int slashIdx = trimmed.LastIndexOf('/');
+            string name = slashIdx >= 0 ? trimmed.Substring(slashIdx + 1) : trimmed;
             foreach (char c in Path.GetInvalidFileNameChars())
             {
                 name = name.Replace(c, '_');
             }
-            name = name.Replace("..", "_").Trim().TrimEnd('.');
-            return string.IsNullOrWhiteSpace(name) ? "download.bin" : name;
+            name = name.Trim().TrimEnd('.');
+            if (string.IsNullOrWhiteSpace(name) || name == "." || name == "..")
+            {
+                return "download.bin";
+            }
+            return name;
         }
 
         private static string SanitizeFolderName(string rawName)
         {
             string name = (rawName ?? string.Empty).Trim();
+            if (name.Contains("/") || name.Contains("\\"))
+            {
+                return string.Empty;
+            }
             foreach (char c in Path.GetInvalidFileNameChars())
             {
                 name = name.Replace(c, '_');
             }
-            if (name == "." || name == ".." || name.Contains(".."))
+            name = name.Trim().TrimEnd('.');
+            if (string.IsNullOrWhiteSpace(name) || name == "." || name == "..")
             {
                 return string.Empty;
             }
-            return name.Trim().TrimEnd('.');
+            return name;
         }
 
         private static string FormatBytes(long bytes)

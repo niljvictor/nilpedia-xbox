@@ -11,240 +11,242 @@
     Background="#101512"
     Foreground="#F3F7F4">
 
-    <Grid Width="580" MaxHeight="520">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-        </Grid.RowDefinitions>
+    <ScrollViewer MaxHeight="380" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <Grid Width="560" Padding="0,0,8,0">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
 
-        <!-- Cabeçalho informativo -->
-        <TextBlock x:Name="FileInfoText"
-                   Grid.Row="0"
-                   Text="Escolha a pasta no USB/SSD:"
-                   Foreground="#B8C9BE"
-                   FontSize="13"
-                   TextWrapping="Wrap"
-                   Margin="0,0,0,8" />
+            <!-- Cabeçalho informativo -->
+            <TextBlock x:Name="FileInfoText"
+                       Grid.Row="0"
+                       Text="Escolha a pasta no USB/SSD:"
+                       Foreground="#B8C9BE"
+                       FontSize="13"
+                       TextWrapping="Wrap"
+                       Margin="0,0,0,6" />
 
-        <!-- Barra de Drives detectados (E:, D:, F:, etc.) + Ações rápidas -->
-        <Grid Grid.Row="1" Margin="0,0,0,8">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-            </Grid.ColumnDefinitions>
-
-            <StackPanel x:Name="DrivesPanel" Grid.Column="0" Orientation="Horizontal" Spacing="6" />
-
-            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
-                <Button x:Name="BtnLastFolder"
-                        Content="⏱ Última Pasta"
-                        Click="BtnLastFolder_Click"
-                        Visibility="Collapsed"
-                        Background="#1A261F"
-                        BorderBrush="#2E4738"
-                        Padding="8,4"
-                        CornerRadius="6"
-                        FontSize="12" />
-                <Button x:Name="BtnUpFolder"
-                        Content="⬆ Subir"
-                        Click="BtnUpFolder_Click"
-                        Background="#1A261F"
-                        BorderBrush="#2E4738"
-                        Padding="8,4"
-                        CornerRadius="6"
-                        FontSize="12" />
-                <Button x:Name="BtnNewFolder"
-                        Content="+ Nova Pasta"
-                        Click="BtnNewFolder_Click"
-                        Background="#107C10"
-                        Foreground="White"
-                        Padding="8,4"
-                        CornerRadius="6"
-                        FontSize="12" />
-            </StackPanel>
-        </Grid>
-
-        <!-- Caminho atual + Espaço livre -->
-        <Border Grid.Row="2"
-                Background="#090D0B"
-                BorderBrush="#223027"
-                BorderThickness="1"
-                CornerRadius="6"
-                Padding="10,6"
-                Margin="0,0,0,8">
-            <Grid>
+            <!-- Barra de Drives detectados (E:, D:, F:, etc.) + Ações rápidas -->
+            <Grid Grid.Row="1" Margin="0,0,0,6">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <TextBlock x:Name="CurrentPathText"
-                           Grid.Column="0"
-                           Text="Detectando unidades..."
-                           Foreground="#00E676"
-                           FontFamily="Consolas"
-                           FontSize="12"
-                           TextTrimming="CharacterEllipsis" />
-                <TextBlock x:Name="FreeSpaceText"
-                           Grid.Column="1"
-                           Text=""
-                           Foreground="#9FB0A5"
-                           FontSize="11"
-                           Margin="10,0,0,0" />
+
+                <StackPanel x:Name="DrivesPanel" Grid.Column="0" Orientation="Horizontal" Spacing="6" />
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                    <Button x:Name="BtnLastFolder"
+                            Content="⏱ Última"
+                            Click="BtnLastFolder_Click"
+                            Visibility="Collapsed"
+                            Background="#1A261F"
+                            BorderBrush="#2E4738"
+                            Padding="8,4"
+                            CornerRadius="6"
+                            FontSize="12" />
+                    <Button x:Name="BtnUpFolder"
+                            Content="⬆ Subir"
+                            Click="BtnUpFolder_Click"
+                            Background="#1A261F"
+                            BorderBrush="#2E4738"
+                            Padding="8,4"
+                            CornerRadius="6"
+                            FontSize="12" />
+                    <Button x:Name="BtnNewFolder"
+                            Content="+ Pasta"
+                            Click="BtnNewFolder_Click"
+                            Background="#107C10"
+                            Foreground="White"
+                            Padding="8,4"
+                            CornerRadius="6"
+                            FontSize="12" />
+                </StackPanel>
             </Grid>
-        </Border>
 
-        <!-- Painel inline de criação de nova pasta -->
-        <Grid x:Name="NewFolderPanel" Grid.Row="3" Visibility="Collapsed" Margin="0,0,0,8">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-            </Grid.ColumnDefinitions>
-            <TextBox x:Name="NewFolderNameBox"
-                     Grid.Column="0"
-                     PlaceholderText="Nome da nova pasta (ex: PS2, GameCube, PSP)"
-                     Margin="0,0,6,0" />
-            <Button Grid.Column="1"
-                    Content="Criar"
-                    Click="BtnConfirmNewFolder_Click"
-                    Background="#107C10"
-                    Foreground="White"
-                    Margin="0,0,6,0" />
-            <Button Grid.Column="2"
-                    Content="Cancelar"
-                    Click="BtnCancelNewFolder_Click" />
-        </Grid>
+            <!-- Caminho atual + Espaço livre -->
+            <Border Grid.Row="2"
+                    Background="#090D0B"
+                    BorderBrush="#223027"
+                    BorderThickness="1"
+                    CornerRadius="6"
+                    Padding="10,5"
+                    Margin="0,0,0,6">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="CurrentPathText"
+                               Grid.Column="0"
+                               Text="Detectando unidades..."
+                               Foreground="#00E676"
+                               FontFamily="Consolas"
+                               FontSize="12"
+                               TextTrimming="CharacterEllipsis" />
+                    <TextBlock x:Name="FreeSpaceText"
+                               Grid.Column="1"
+                               Text=""
+                               Foreground="#9FB0A5"
+                               FontSize="11"
+                               Margin="10,0,0,0" />
+                </Grid>
+            </Border>
 
-        <!-- Lista de Pastas (e arquivos .zip/.rar/.7z no modo Extrair USB) -->
-        <Border Grid.Row="4"
-                Background="#0B100D"
-                BorderBrush="#1F2E24"
-                BorderThickness="1"
-                CornerRadius="6"
-                MinHeight="170"
-                MaxHeight="210"
-                Margin="0,0,0,8">
-            <Grid>
-                <ListView x:Name="FoldersListView"
-                          IsItemClickEnabled="True"
-                          SelectionMode="Single"
-                          ItemClick="FoldersListView_ItemClick">
-                    <ListView.ItemTemplate>
-                        <DataTemplate x:DataType="local:BrowserListItem">
-                            <Grid Padding="4,5">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="0"
-                                           Text="{x:Bind DisplayText}"
-                                           Foreground="#F3F7F4"
-                                           FontSize="13"
-                                           TextTrimming="CharacterEllipsis" />
-                                <TextBlock Grid.Column="1"
-                                           Text="{x:Bind SubText}"
-                                           Foreground="#8AA395"
-                                           FontSize="11"
-                                           Margin="10,0,0,0"
-                                           VerticalAlignment="Center" />
-                            </Grid>
-                        </DataTemplate>
-                    </ListView.ItemTemplate>
-                </ListView>
-
-                <TextBlock x:Name="EmptyFolderHint"
-                           Text="Nenhuma subpasta aqui. Você pode salvar diretamente nesta pasta ou criar uma nova."
-                           Foreground="#7A8F82"
-                           FontSize="12"
-                           HorizontalAlignment="Center"
-                           VerticalAlignment="Center"
-                           TextAlignment="Center"
-                           TextWrapping="Wrap"
-                           Margin="16"
-                           Visibility="Collapsed" />
+            <!-- Painel inline de criação de nova pasta -->
+            <Grid x:Name="NewFolderPanel" Grid.Row="3" Visibility="Collapsed" Margin="0,0,0,6">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBox x:Name="NewFolderNameBox"
+                         Grid.Column="0"
+                         PlaceholderText="Nome da nova pasta (ex: PS2, GameCube, PSP)"
+                         Margin="0,0,6,0" />
+                <Button Grid.Column="1"
+                        Content="Criar"
+                        Click="BtnConfirmNewFolder_Click"
+                        Background="#107C10"
+                        Foreground="White"
+                        Margin="0,0,6,0" />
+                <Button Grid.Column="2"
+                        Content="Cancelar"
+                        Click="BtnCancelNewFolder_Click" />
             </Grid>
-        </Border>
 
-        <!-- Nome do arquivo (Modo Download) -->
-        <StackPanel x:Name="FileNamePanel" Grid.Row="5" Spacing="4" Margin="0,0,0,8">
-            <TextBlock Text="Nome do arquivo:" Foreground="#9FB0A5" FontSize="12" />
-            <TextBox x:Name="FileNameBox"
-                     TextChanged="FileNameBox_TextChanged"
-                     PlaceholderText="nome_do_jogo.zip" />
-        </StackPanel>
+            <!-- Lista de Pastas (e arquivos .zip/.rar/.7z no modo Extrair USB) -->
+            <Border Grid.Row="4"
+                    Background="#0B100D"
+                    BorderBrush="#1F2E24"
+                    BorderThickness="1"
+                    CornerRadius="6"
+                    MinHeight="110"
+                    MaxHeight="155"
+                    Margin="0,0,0,6">
+                <Grid>
+                    <ListView x:Name="FoldersListView"
+                              IsItemClickEnabled="True"
+                              SelectionMode="Single"
+                              ItemClick="FoldersListView_ItemClick">
+                        <ListView.ItemTemplate>
+                            <DataTemplate x:DataType="local:BrowserListItem">
+                                <Grid Padding="4,4">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0"
+                                               Text="{x:Bind DisplayText}"
+                                               Foreground="#F3F7F4"
+                                               FontSize="13"
+                                               TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Grid.Column="1"
+                                               Text="{x:Bind SubText}"
+                                               Foreground="#8AA395"
+                                               FontSize="11"
+                                               Margin="10,0,0,0"
+                                               VerticalAlignment="Center" />
+                                </Grid>
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
 
-        <!-- Arquivo selecionado (Modo Extrair USB) -->
-        <Border x:Name="SelectedArchivePanel"
-                Grid.Row="6"
-                Visibility="Collapsed"
-                Background="#142019"
-                BorderBrush="#00E676"
-                BorderThickness="1"
-                CornerRadius="6"
-                Padding="10,6"
-                Margin="0,0,0,8">
-            <TextBlock x:Name="SelectedArchiveText"
-                       Text="Clique em um arquivo 📦 .zip, .rar ou .7z na lista acima para extrair."
-                       Foreground="#E2F5E9"
-                       FontSize="12"
-                       TextWrapping="Wrap" />
-        </Border>
+                    <TextBlock x:Name="EmptyFolderHint"
+                               Text="Nenhuma subpasta aqui. Você pode salvar diretamente nesta pasta ou criar uma nova."
+                               Foreground="#7A8F82"
+                               FontSize="12"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center"
+                               TextAlignment="Center"
+                               TextWrapping="Wrap"
+                               Margin="14"
+                               Visibility="Collapsed" />
+                </Grid>
+            </Border>
 
-        <!-- Opções de Extração (.zip / .rar / .7z) -->
-        <Border x:Name="ExtractOptionsPanel"
-                Grid.Row="7"
-                Visibility="Collapsed"
-                Background="#121C16"
-                BorderBrush="#274031"
-                BorderThickness="1"
-                CornerRadius="6"
-                Padding="10,8"
-                Margin="0,0,0,6">
-            <StackPanel Spacing="4">
-                <CheckBox x:Name="ChkAutoExtract"
-                          Content="📦 Extrair automaticamente após o download (.zip / .rar / .7z)"
-                          IsChecked="False"
-                          Checked="ChkAutoExtract_Changed"
-                          Unchecked="ChkAutoExtract_Changed"
-                          Foreground="#E8F5EC"
-                          FontSize="12" />
-                <TextBlock x:Name="ExtractHintText"
-                           Text="Dica: deixe desmarcado para emuladores que rodam zipado (SNES, GBA, Arcade). Marque para PS1, PS2, PSP, GameCube e Wii."
-                           Foreground="#8BA495"
-                           FontSize="11"
-                           TextWrapping="Wrap"
-                           Margin="28,0,0,2" />
-                <CheckBox x:Name="ChkDeleteArchive"
-                          Content="🗑 Apagar o arquivo compactado após extrair com sucesso"
-                          IsChecked="False"
-                          IsEnabled="False"
-                          Foreground="#CFE0D5"
-                          FontSize="12"
-                          Margin="24,0,0,0" />
-                <CheckBox x:Name="ChkCreateSubfolder"
-                          Content="📁 Extrair dentro de uma subpasta com o nome do jogo"
-                          IsChecked="False"
-                          IsEnabled="False"
-                          Foreground="#CFE0D5"
-                          FontSize="12"
-                          Margin="24,0,0,0" />
+            <!-- Nome do arquivo (Modo Download) -->
+            <StackPanel x:Name="FileNamePanel" Grid.Row="5" Spacing="3" Margin="0,0,0,6">
+                <TextBlock Text="Nome do arquivo:" Foreground="#9FB0A5" FontSize="12" />
+                <TextBox x:Name="FileNameBox"
+                         TextChanged="FileNameBox_TextChanged"
+                         PlaceholderText="nome_do_jogo.zip" />
             </StackPanel>
-        </Border>
 
-        <!-- Mensagem de erro -->
-        <TextBlock x:Name="ErrorText"
-                   Grid.Row="8"
-                   Text=""
-                   Foreground="#FF6B6B"
-                   FontSize="12"
-                   TextWrapping="Wrap"
-                   Visibility="Collapsed" />
-    </Grid>
+            <!-- Arquivo selecionado (Modo Extrair USB) -->
+            <Border x:Name="SelectedArchivePanel"
+                    Grid.Row="6"
+                    Visibility="Collapsed"
+                    Background="#142019"
+                    BorderBrush="#00E676"
+                    BorderThickness="1"
+                    CornerRadius="6"
+                    Padding="10,5"
+                    Margin="0,0,0,6">
+                <TextBlock x:Name="SelectedArchiveText"
+                           Text="Clique em um arquivo 📦 .zip, .rar ou .7z na lista acima para extrair."
+                           Foreground="#E2F5E9"
+                           FontSize="12"
+                           TextWrapping="Wrap" />
+            </Border>
+
+            <!-- Opções de Extração (.zip / .rar / .7z) -->
+            <Border x:Name="ExtractOptionsPanel"
+                    Grid.Row="7"
+                    Visibility="Collapsed"
+                    Background="#121C16"
+                    BorderBrush="#274031"
+                    BorderThickness="1"
+                    CornerRadius="6"
+                    Padding="10,6"
+                    Margin="0,0,0,6">
+                <StackPanel Spacing="3">
+                    <CheckBox x:Name="ChkAutoExtract"
+                              Content="📦 Extrair automaticamente após o download (.zip / .rar / .7z)"
+                              IsChecked="False"
+                              Checked="ChkAutoExtract_Changed"
+                              Unchecked="ChkAutoExtract_Changed"
+                              Foreground="#E8F5EC"
+                              FontSize="12" />
+                    <TextBlock x:Name="ExtractHintText"
+                               Text="Dica: desmarque para consoles que rodam zipado (SNES, GBA, Arcade). Marque para PS1, PS2, PSP, GameCube e Wii."
+                               Foreground="#8BA495"
+                               FontSize="11"
+                               TextWrapping="Wrap"
+                               Margin="28,0,0,2" />
+                    <CheckBox x:Name="ChkDeleteArchive"
+                              Content="🗑 Apagar o compactado após extrair com sucesso"
+                              IsChecked="False"
+                              IsEnabled="False"
+                              Foreground="#CFE0D5"
+                              FontSize="12"
+                              Margin="24,0,0,0" />
+                    <CheckBox x:Name="ChkCreateSubfolder"
+                              Content="📁 Extrair em subpasta com o nome do jogo"
+                              IsChecked="False"
+                              IsEnabled="False"
+                              Foreground="#CFE0D5"
+                              FontSize="12"
+                              Margin="24,0,0,0" />
+                </StackPanel>
+            </Border>
+
+            <!-- Mensagem de erro -->
+            <TextBlock x:Name="ErrorText"
+                       Grid.Row="8"
+                       Text=""
+                       Foreground="#FF6B6B"
+                       FontSize="12"
+                       TextWrapping="Wrap"
+                       Visibility="Collapsed" />
+        </Grid>
+    </ScrollViewer>
 </ContentDialog>

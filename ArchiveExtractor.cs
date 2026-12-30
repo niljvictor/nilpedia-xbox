@@ -55,9 +55,9 @@ namespace NilpediaXbox
             IProgress<ExtractionProgress> progress,
             CancellationToken ct)
         {
-            if (string.IsNullOrWhiteSpace(archiveFilePath) || !File.Exists(archiveFilePath))
+            if (string.IsNullOrWhiteSpace(archiveFilePath))
             {
-                throw new FileNotFoundException("O arquivo compactado não foi encontrado no disco.", archiveFilePath);
+                throw new ArgumentException("O caminho do arquivo compactado é inválido.", nameof(archiveFilePath));
             }
 
             if (string.IsNullOrWhiteSpace(destinationFolderPath))
@@ -65,14 +65,50 @@ namespace NilpediaXbox
                 throw new ArgumentException("A pasta de destino é inválida.", nameof(destinationFolderPath));
             }
 
+            // Verifica existência via Win32 com fallback para WinRT StorageFile (Xbox USB)
+            StorageFile sourceStorageFile = null;
+            bool existsWin32 = false;
+            try
+            {
+                existsWin32 = File.Exists(archiveFilePath);
+            }
+            catch
+            {
+                existsWin32 = false;
+            }
+
+            if (!existsWin32)
+            {
+                try
+                {
+                    sourceStorageFile = await StorageFile.GetFileFromPathAsync(archiveFilePath);
+                }
+                catch
+                {
+                    throw new FileNotFoundException("O arquivo compactado não foi encontrado no disco.", archiveFilePath);
+                }
+            }
+
             string finalDestFolder = destinationFolderPath;
             StorageFolder finalStorageFolder = destinationStorageFolder;
+
+            if (finalStorageFolder == null)
+            {
+                try
+                {
+                    finalStorageFolder = await StorageFolder.GetFolderFromPathAsync(finalDestFolder);
+                }
+                catch
+                {
+                    finalStorageFolder = null;
+                }
+            }
 
             if (createGameSubfolder)
             {
                 string rawFolderName = Path.GetFileNameWithoutExtension(archiveFilePath);
                 string safeSubName = SanitizeSegment(rawFolderName);
-                if (string.IsNullOrWhiteSpace(safeSubName))
+                if (string.IsNullOrWhiteSpace(safeSubName) || safeSubName == "." || safeSubName == "..")
                 {
                     safeSubName = "Extraido";
                 }
@@ -96,33 +132,49 @@ namespace NilpediaXbox
                 }
             }
 
+            // Abre o arquivo de leitura uma única vez por chamada (com fallback WinRT se FileStream for bloqueado)
+            Stream archiveStream = await OpenArchiveReadStreamAsync(archiveFilePath, sourceStorageFile);
             string ext = Path.GetExtension(archiveFilePath).ToLowerInvariant();
             ExtractionResult result;
 
-            if (ext == ".zip")
+            try
             {
-                try
+                result = await Task.Run(async () =>
                 {
-                    result = await Task.Run(() => ExtractZipNative(archiveFilePath, finalDestFolder, progress, ct), ct);
-                }
-                catch (InvalidDataException)
-                {
-                    // Fallback para SharpCompress se o ZIP usar Deflate64, LZMA ou cabeçalho não padrão
-                    result = await Task.Run(() => ExtractWithSharpCompress(archiveFilePath, finalDestFolder, progress, ct), ct);
-                }
-                catch (NotSupportedException)
-                {
-                    result = await Task.Run(() => ExtractWithSharpCompress(archiveFilePath, finalDestFolder, progress, ct), ct);
-                }
+                    if (ext == ".zip")
+                    {
+                        try
+                        {
+                            return await ExtractZipNativeAsync(archiveStream, archiveFilePath, finalDestFolder, finalStorageFolder, progress, ct);
+                        }
+                        catch (InvalidDataException)
+                        {
+                            // Reabre stream limpo para fallback SharpCompress (ZIP Deflate64 / LZMA / não padrão)
+                            archiveStream.Dispose();
+                            archiveStream = await OpenArchiveReadStreamAsync(archiveFilePath, sourceStorageFile);
+                            return await ExtractWithSharpCompressAsync(archiveStream, archiveFilePath, finalDestFolder, finalStorageFolder, progress, ct);
+                        }
+                        catch (NotSupportedException)
+                        {
+                            archiveStream.Dispose();
+                            archiveStream = await OpenArchiveReadStreamAsync(archiveFilePath, sourceStorageFile);
+                            return await ExtractWithSharpCompressAsync(archiveStream, archiveFilePath, finalDestFolder, finalStorageFolder, progress, ct);
+                        }
+                    }
+                    else
+                    {
+                        return await ExtractWithSharpCompressAsync(archiveStream, archiveFilePath, finalDestFolder, finalStorageFolder, progress, ct);
+                    }
+                }, ct);
             }
-            else
+            finally
             {
-                result = await Task.Run(() => ExtractWithSharpCompress(archiveFilePath, finalDestFolder, progress, ct), ct);
+                archiveStream.Dispose();
             }
 
             result.DestinationDirectory = finalDestFolder;
 
-            // Só apaga o arquivo compactado depois que 100% da extração concluiu sem erros
+            // Só apaga o arquivo compactado depois que 100% da extração concluiu sem erros e nenhum arquivo extraído sobrescreveu a origem
             if (deleteArchiveAfterSuccess && result.FilesExtracted > 0)
             {
                 try
@@ -132,13 +184,17 @@ namespace NilpediaXbox
                         File.Delete(archiveFilePath);
                         result.SourceArchiveDeleted = true;
                     }
+                    else if (sourceStorageFile != null)
+                    {
+                        await sourceStorageFile.DeleteAsync(StorageDeleteOption.PermanentDelete);
+                        result.SourceArchiveDeleted = true;
+                    }
                 }
                 catch
                 {
-                    // Tenta fallback via StorageFile caso necessário
                     try
                     {
-                        StorageFile sf = await StorageFile.GetFileFromPathAsync(archiveFilePath);
+                        StorageFile sf = sourceStorageFile ?? await StorageFile.GetFileFromPathAsync(archiveFilePath);
                         await sf.DeleteAsync(StorageDeleteOption.PermanentDelete);
                         result.SourceArchiveDeleted = true;
                     }
@@ -152,17 +208,66 @@ namespace NilpediaXbox
             return result;
         }
 
-        private static ExtractionResult ExtractZipNative(
-            string archiveFilePath,
+        private static async Task<Stream> OpenArchiveReadStreamAsync(string archiveFilePath, StorageFile cachedStorageFile)
+        {
+            try
+            {
+                return new FileStream(archiveFilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                StorageFile sf = cachedStorageFile ?? await StorageFile.GetFileFromPathAsync(archiveFilePath);
+                return await sf.OpenStreamForReadAsync();
+            }
+        }
+
+        private static async Task<Stream> OpenOutputStreamAsync(
             string destinationRoot,
+            StorageFolder destinationStorageFolder,
+            List<string> cleanSegments,
+            string fullTargetPath)
+        {
+            try
+            {
+                string targetDir = Path.GetDirectoryName(fullTargetPath);
+                if (!string.IsNullOrEmpty(targetDir))
+                {
+                    Directory.CreateDirectory(targetDir);
+                }
+                return new FileStream(fullTargetPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                StorageFolder current = destinationStorageFolder;
+                if (current == null)
+                {
+                    current = await StorageFolder.GetFolderFromPathAsync(destinationRoot);
+                }
+
+                for (int i = 0; i < cleanSegments.Count - 1; i++)
+                {
+                    current = await current.CreateFolderAsync(cleanSegments[i], CreationCollisionOption.OpenIfExists);
+                }
+
+                string fileName = cleanSegments[cleanSegments.Count - 1];
+                StorageFile outFile = await current.CreateFileAsync(fileName, CreationCollisionOption.ReplaceExisting);
+                return await outFile.OpenStreamForWriteAsync();
+            }
+        }
+
+        private static async Task<ExtractionResult> ExtractZipNativeAsync(
+            Stream archiveStream,
+            string sourceArchivePath,
+            string destinationRoot,
+            StorageFolder destinationStorageFolder,
             IProgress<ExtractionProgress> progress,
             CancellationToken ct)
         {
             string fullDestRoot = NormalizeRootForPrefixCheck(destinationRoot);
-            Directory.CreateDirectory(destinationRoot);
+            string fullSourcePath = SafeGetFullPath(sourceArchivePath);
+            TryCreateDirectory(destinationRoot);
 
-            using (var fs = new FileStream(archiveFilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536))
-            using (var zip = new ZipArchive(fs, ZipArchiveMode.Read, false))
+            using (var zip = new ZipArchive(archiveStream, ZipArchiveMode.Read, true))
             {
                 var fileEntries = zip.Entries
                     .Where(e => !string.IsNullOrEmpty(e.Name) && !e.FullName.EndsWith("/") && !e.FullName.EndsWith("\\"))
@@ -194,11 +299,14 @@ namespace NilpediaXbox
                 {
                     ct.ThrowIfCancellationRequested();
 
-                    string safeTargetPath = ResolveSafeOutputPath(destinationRoot, fullDestRoot, entry.FullName);
-                    string targetDir = Path.GetDirectoryName(safeTargetPath);
-                    if (!string.IsNullOrEmpty(targetDir))
+                    List<string> cleanSegments;
+                    string safeTargetPath = ResolveSafeOutputPath(destinationRoot, fullDestRoot, entry.FullName, out cleanSegments);
+
+                    if (!string.IsNullOrEmpty(fullSourcePath) &&
+                        string.Equals(safeTargetPath, fullSourcePath, StringComparison.OrdinalIgnoreCase))
                     {
-                        Directory.CreateDirectory(targetDir);
+                        throw new InvalidOperationException(
+                            "O arquivo compactado contém um arquivo com o mesmo nome dele mesmo. Marque 'Extrair em subpasta com o nome do jogo' para evitar sobrescrever.");
                     }
 
                     string entryDisplayName = Path.GetFileName(safeTargetPath);
@@ -210,13 +318,13 @@ namespace NilpediaXbox
                     try
                     {
                         using (Stream entryStream = entry.Open())
-                        using (var outStream = new FileStream(safeTargetPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+                        using (Stream outStream = await OpenOutputStreamAsync(destinationRoot, destinationStorageFolder, cleanSegments, safeTargetPath))
                         {
                             int read;
-                            while ((read = entryStream.Read(buffer, 0, buffer.Length)) > 0)
+                            while ((read = await entryStream.ReadAsync(buffer, 0, buffer.Length, ct)) > 0)
                             {
                                 ct.ThrowIfCancellationRequested();
-                                outStream.Write(buffer, 0, read);
+                                await outStream.WriteAsync(buffer, 0, read, ct);
                                 extractedBytes += read;
 
                                 if (timer.ElapsedMilliseconds >= 250)
@@ -225,6 +333,7 @@ namespace NilpediaXbox
                                     ReportProgress(progress, entryDisplayName, extractedCount + 1, fileEntries.Count, extractedBytes, totalUncompressed);
                                 }
                             }
+                            await outStream.FlushAsync(ct);
                         }
                     }
                     catch (OperationCanceledException)
@@ -247,25 +356,32 @@ namespace NilpediaXbox
             }
         }
 
-        private static ExtractionResult ExtractWithSharpCompress(
-            string archiveFilePath,
+        private static async Task<ExtractionResult> ExtractWithSharpCompressAsync(
+            Stream archiveStream,
+            string sourceArchivePath,
             string destinationRoot,
+            StorageFolder destinationStorageFolder,
             IProgress<ExtractionProgress> progress,
             CancellationToken ct)
         {
             string fullDestRoot = NormalizeRootForPrefixCheck(destinationRoot);
-            Directory.CreateDirectory(destinationRoot);
+            string fullSourcePath = SafeGetFullPath(sourceArchivePath);
+            TryCreateDirectory(destinationRoot);
+
+            if (archiveStream.CanSeek)
+            {
+                archiveStream.Position = 0;
+            }
 
             var options = new ReaderOptions
             {
                 LookForHeader = true,
-                LeaveStreamOpen = false
+                LeaveStreamOpen = true
             };
 
             try
             {
-                using (var fs = new FileStream(archiveFilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536))
-                using (IArchive archive = ArchiveFactory.Open(fs, options))
+                using (IArchive archive = ArchiveFactory.Open(archiveStream, options))
                 {
                     int totalFiles = 0;
                     long totalBytes = 0;
@@ -321,11 +437,14 @@ namespace NilpediaXbox
                                 continue;
                             }
 
-                            string safeTargetPath = ResolveSafeOutputPath(destinationRoot, fullDestRoot, entryKey);
-                            string targetDir = Path.GetDirectoryName(safeTargetPath);
-                            if (!string.IsNullOrEmpty(targetDir))
+                            List<string> cleanSegments;
+                            string safeTargetPath = ResolveSafeOutputPath(destinationRoot, fullDestRoot, entryKey, out cleanSegments);
+
+                            if (!string.IsNullOrEmpty(fullSourcePath) &&
+                                string.Equals(safeTargetPath, fullSourcePath, StringComparison.OrdinalIgnoreCase))
                             {
-                                Directory.CreateDirectory(targetDir);
+                                throw new InvalidOperationException(
+                                    "O arquivo compactado contém um arquivo com o mesmo nome dele mesmo. Marque 'Extrair em subpasta com o nome do jogo' para evitar sobrescrever.");
                             }
 
                             string entryDisplayName = Path.GetFileName(safeTargetPath);
@@ -337,13 +456,13 @@ namespace NilpediaXbox
                             try
                             {
                                 using (Stream entryStream = reader.OpenEntryStream())
-                                using (var outStream = new FileStream(safeTargetPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+                                using (Stream outStream = await OpenOutputStreamAsync(destinationRoot, destinationStorageFolder, cleanSegments, safeTargetPath))
                                 {
                                     int read;
-                                    while ((read = entryStream.Read(buffer, 0, buffer.Length)) > 0)
+                                    while ((read = await entryStream.ReadAsync(buffer, 0, buffer.Length, ct)) > 0)
                                     {
                                         ct.ThrowIfCancellationRequested();
-                                        outStream.Write(buffer, 0, read);
+                                        await outStream.WriteAsync(buffer, 0, read, ct);
                                         extractedBytes += read;
 
                                         if (timer.ElapsedMilliseconds >= 250)
@@ -352,6 +471,7 @@ namespace NilpediaXbox
                                             ReportProgress(progress, entryDisplayName, extractedCount + 1, totalFiles, extractedBytes, totalBytes);
                                         }
                                     }
+                                    await outStream.FlushAsync(ct);
                                 }
                             }
                             catch (OperationCanceledException)
@@ -384,6 +504,30 @@ namespace NilpediaXbox
             }
         }
 
+        private static void TryCreateDirectory(string path)
+        {
+            try
+            {
+                Directory.CreateDirectory(path);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Será tratado pelo fallback StorageFolder em OpenOutputStreamAsync
+            }
+        }
+
+        private static string SafeGetFullPath(string path)
+        {
+            try
+            {
+                return Path.GetFullPath(path);
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
         private static void VerifyDiskSpace(string destinationRoot, long requiredBytes)
         {
             if (requiredBytes <= 0) return;
@@ -396,7 +540,6 @@ namespace NilpediaXbox
                 var di = new DriveInfo(root);
                 if (di.IsReady && di.AvailableFreeSpace > 0)
                 {
-                    // Exige uma pequena margem de segurança de 32 MB além do tamanho descomprimido
                     long neededWithMargin = requiredBytes + (32L * 1024L * 1024L);
                     if (di.AvailableFreeSpace < neededWithMargin)
                     {
@@ -425,22 +568,34 @@ namespace NilpediaXbox
             return full;
         }
 
-        // Proteção rígida contra Zip Slip / Path Traversal (impede gravação fora da pasta escolhida no USB/SSD)
-        private static string ResolveSafeOutputPath(string destinationRoot, string normalizedFullDestRoot, string rawEntryKey)
+        // Proteção rígida contra Zip Slip / Path Traversal (permite reticências "..." legítimas no nome da ROM)
+        private static string ResolveSafeOutputPath(
+            string destinationRoot,
+            string normalizedFullDestRoot,
+            string rawEntryKey,
+            out List<string> cleanSegments)
         {
             string normalizedKey = (rawEntryKey ?? string.Empty).Replace('\\', '/').Trim();
+
+            // Rejeita caminhos absolutos (ex: C:/... ou //server/...)
+            if (normalizedKey.StartsWith("/") || (normalizedKey.Length >= 2 && normalizedKey[1] == ':'))
+            {
+                throw new InvalidOperationException($"Caminho absoluto bloqueado dentro do arquivo compactado: '{rawEntryKey}'.");
+            }
+
             string[] rawSegments = normalizedKey.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
 
-            var cleanSegments = new List<string>();
+            cleanSegments = new List<string>();
             foreach (string seg in rawSegments)
             {
-                if (seg == "." || seg == ".." || seg.Contains(".."))
+                string trimmedSeg = seg.Trim();
+                if (trimmedSeg == "." || trimmedSeg == "..")
                 {
                     throw new InvalidOperationException($"Caminho inseguro detectado dentro do arquivo compactado: '{rawEntryKey}'.");
                 }
 
-                string clean = SanitizeSegment(seg);
-                if (!string.IsNullOrWhiteSpace(clean))
+                string clean = SanitizeSegment(trimmedSeg);
+                if (!string.IsNullOrWhiteSpace(clean) && clean != "." && clean != "..")
                 {
                     cleanSegments.Add(clean);
                 }
