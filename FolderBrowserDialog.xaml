@@ -8,16 +8,24 @@
     CloseButtonText="Cancelar"
     DefaultButton="Primary"
     PrimaryButtonClick="ContentDialog_PrimaryButtonClick"
-    Background="#101512"
+    Background="#0E1612"
     Foreground="#F3F7F4">
 
     <ContentDialog.Resources>
         <x:Double x:Key="ContentDialogMaxWidth">680</x:Double>
+        <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#1E3A2D" />
+        <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="#00E676" />
+        <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="#FFFFFF" />
+        <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#12261D" />
+        <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="#00C853" />
+        <SolidColorBrush x:Key="ButtonForegroundPressed" Color="#E4F7EC" />
     </ContentDialog.Resources>
 
-    <ScrollViewer MaxHeight="380" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <ScrollViewer MaxHeight="390" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <Grid HorizontalAlignment="Stretch" MinWidth="460" MaxWidth="560" Padding="0,0,8,0">
             <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
@@ -52,36 +60,62 @@
                             Content="⏱ Última"
                             Click="BtnLastFolder_Click"
                             Visibility="Collapsed"
-                            Background="#1A261F"
-                            BorderBrush="#2E4738"
+                            Background="#17211B"
+                            BorderBrush="#26382E"
+                            Foreground="#DCEAE1"
                             Padding="8,4"
-                            CornerRadius="6"
+                            CornerRadius="7"
                             FontSize="12" />
                     <Button x:Name="BtnUpFolder"
-                            Content="⬆ Subir"
                             Click="BtnUpFolder_Click"
-                            Background="#1A261F"
-                            BorderBrush="#2E4738"
+                            Background="#17211B"
+                            BorderBrush="#26382E"
+                            Foreground="#DCEAE1"
                             Padding="8,4"
-                            CornerRadius="6"
-                            FontSize="12" />
+                            CornerRadius="7"
+                            FontSize="12">
+                        <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                            <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE74A;" FontSize="11" Foreground="#8FB09D" />
+                            <TextBlock Text="Subir" FontSize="12" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
                     <Button x:Name="BtnNewFolder"
-                            Content="+ Pasta"
                             Click="BtnNewFolder_Click"
-                            Background="#107C10"
-                            Foreground="White"
+                            Background="#0D6E1C"
+                            BorderBrush="#00E676"
+                            Foreground="#FFFFFF"
                             Padding="8,4"
-                            CornerRadius="6"
-                            FontSize="12" />
+                            CornerRadius="7"
+                            FontSize="12">
+                        <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                            <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE710;" FontSize="11" Foreground="#FFFFFF" />
+                            <TextBlock Text="Pasta" FontSize="12" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="BtnDeleteItem"
+                            Click="BtnDeleteItem_Click"
+                            Visibility="Collapsed"
+                            IsEnabled="False"
+                            Background="#4A171B"
+                            BorderBrush="#B83B44"
+                            Foreground="#FFE5E7"
+                            Padding="8,4"
+                            CornerRadius="7"
+                            FontSize="12">
+                        <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                            <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE74D;" FontSize="11" Foreground="#FF8A93" />
+                            <TextBlock x:Name="BtnDeleteItemText" Text="Excluir" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
                 </StackPanel>
             </Grid>
 
             <!-- Caminho atual + Espaço livre -->
             <Border Grid.Row="2"
-                    Background="#090D0B"
-                    BorderBrush="#223027"
+                    Background="#090E0B"
+                    BorderBrush="#1F3328"
                     BorderThickness="1"
-                    CornerRadius="6"
+                    CornerRadius="7"
                     Padding="10,5"
                     Margin="0,0,0,6">
                 <Grid>
@@ -119,20 +153,74 @@
                 <Button Grid.Column="1"
                         Content="Criar"
                         Click="BtnConfirmNewFolder_Click"
-                        Background="#107C10"
+                        Background="#0D6E1C"
+                        BorderBrush="#00E676"
                         Foreground="White"
+                        CornerRadius="6"
                         Margin="0,0,6,0" />
                 <Button Grid.Column="2"
                         Content="Cancelar"
-                        Click="BtnCancelNewFolder_Click" />
+                        Click="BtnCancelNewFolder_Click"
+                        CornerRadius="6" />
             </Grid>
 
-            <!-- Lista de Pastas (e arquivos .zip/.rar/.7z no modo Extrair USB) -->
-            <Border Grid.Row="4"
+            <!-- Painel inline de confirmação de exclusão permanente (sem abrir segundo ContentDialog) -->
+            <Border x:Name="DeleteConfirmPanel"
+                    Grid.Row="4"
+                    Visibility="Collapsed"
+                    Background="#2B1114"
+                    BorderBrush="#E04854"
+                    BorderThickness="1.5"
+                    CornerRadius="7"
+                    Padding="10,8"
+                    Margin="0,0,0,6">
+                <StackPanel Spacing="8">
+                    <TextBlock x:Name="DeleteConfirmText"
+                               Text="Confirmar exclusão permanente?"
+                               Foreground="#FFE5E7"
+                               FontSize="12"
+                               TextWrapping="Wrap" />
+                    <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+                        <Button x:Name="BtnCancelDelete"
+                                Content="Cancelar"
+                                Click="BtnCancelDelete_Click"
+                                Background="#1C2621"
+                                BorderBrush="#33473C"
+                                Foreground="#E2EFE7"
+                                Padding="12,5"
+                                CornerRadius="6"
+                                FontSize="12" />
+                        <Button x:Name="BtnConfirmDelete"
+                                Content="Confirmar Exclusão"
+                                Click="BtnConfirmDelete_Click"
+                                Background="#B82530"
+                                BorderBrush="#FF6B77"
+                                Foreground="#FFFFFF"
+                                FontWeight="SemiBold"
+                                Padding="12,5"
+                                CornerRadius="6"
+                                FontSize="12" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- Filtro de visualização no modo USB / Arquivos -->
+            <StackPanel x:Name="FilterOptionsPanel" Grid.Row="5" Visibility="Collapsed" Margin="0,0,0,4">
+                <CheckBox x:Name="ChkShowAllFiles"
+                          Content="Mostrar todos os arquivos (ROMs, ISOs, CHDs, compactados...)"
+                          IsChecked="True"
+                          Checked="ChkShowAllFiles_Changed"
+                          Unchecked="ChkShowAllFiles_Changed"
+                          Foreground="#CFE0D5"
+                          FontSize="12" />
+            </StackPanel>
+
+            <!-- Lista de Pastas e Arquivos -->
+            <Border Grid.Row="6"
                     Background="#0B100D"
-                    BorderBrush="#1F2E24"
+                    BorderBrush="#1F3328"
                     BorderThickness="1"
-                    CornerRadius="6"
+                    CornerRadius="7"
                     MinHeight="110"
                     MaxHeight="155"
                     Margin="0,0,0,6">
@@ -178,25 +266,25 @@
             </Border>
 
             <!-- Nome do arquivo (Modo Download) -->
-            <StackPanel x:Name="FileNamePanel" Grid.Row="5" Spacing="3" Margin="0,0,0,6">
+            <StackPanel x:Name="FileNamePanel" Grid.Row="7" Spacing="3" Margin="0,0,0,6">
                 <TextBlock Text="Nome do arquivo:" Foreground="#9FB0A5" FontSize="12" />
                 <TextBox x:Name="FileNameBox"
                          TextChanged="FileNameBox_TextChanged"
                          PlaceholderText="nome_do_jogo.zip" />
             </StackPanel>
 
-            <!-- Arquivo selecionado (Modo Extrair USB) -->
+            <!-- Item selecionado / Feedback de operação (Modo USB / Arquivos) -->
             <Border x:Name="SelectedArchivePanel"
-                    Grid.Row="6"
+                    Grid.Row="8"
                     Visibility="Collapsed"
-                    Background="#142019"
+                    Background="#14231B"
                     BorderBrush="#00E676"
                     BorderThickness="1"
-                    CornerRadius="6"
+                    CornerRadius="7"
                     Padding="10,5"
                     Margin="0,0,0,6">
                 <TextBlock x:Name="SelectedArchiveText"
-                           Text="Clique em um arquivo 📦 .zip, .rar ou .7z na lista acima para extrair."
+                           Text="Clique em um arquivo para extrair (.zip/.rar/.7z) ou excluir — ou use 'Excluir Pasta' para remover a pasta atual."
                            Foreground="#E2F5E9"
                            FontSize="12"
                            TextWrapping="Wrap" />
@@ -204,12 +292,12 @@
 
             <!-- Opções de Extração (.zip / .rar / .7z) -->
             <Border x:Name="ExtractOptionsPanel"
-                    Grid.Row="7"
+                    Grid.Row="9"
                     Visibility="Collapsed"
-                    Background="#121C16"
-                    BorderBrush="#274031"
+                    Background="#121D17"
+                    BorderBrush="#265745"
                     BorderThickness="1"
-                    CornerRadius="6"
+                    CornerRadius="7"
                     Padding="10,6"
                     Margin="0,0,0,6">
                 <StackPanel Spacing="3">
@@ -245,7 +333,7 @@
 
             <!-- Mensagem de erro -->
             <TextBlock x:Name="ErrorText"
-                       Grid.Row="8"
+                       Grid.Row="10"
                        Text=""
                        Foreground="#FF6B6B"
                        FontSize="12"
