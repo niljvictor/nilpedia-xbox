@@ -709,7 +709,7 @@ namespace NilpediaXbox
                 {
                     if (File.Exists(targetPath))
                     {
-                        try { File.SetAttributes(targetPath, FileAttributes.Normal); } catch { }
+                        try { File.SetAttributes(targetPath, System.IO.FileAttributes.Normal); } catch { }
                         File.Delete(targetPath);
                         deletedWin32 = true;
                     }
@@ -733,9 +733,9 @@ namespace NilpediaXbox
             {
                 foreach (string entry in Directory.EnumerateFileSystemEntries(dirPath, "*", SearchOption.AllDirectories))
                 {
-                    try { File.SetAttributes(entry, FileAttributes.Normal); } catch { }
+                    try { File.SetAttributes(entry, System.IO.FileAttributes.Normal); } catch { }
                 }
-                try { File.SetAttributes(dirPath, FileAttributes.Normal); } catch { }
+                try { File.SetAttributes(dirPath, System.IO.FileAttributes.Normal); } catch { }
             }
             catch
             {
